@@ -66,8 +66,8 @@ pixie_cpu_set_affinity(unsigned processor)
 #if defined WIN32
     DWORD_PTR mask;
     DWORD_PTR result;
-    if (processor > 0)
-        processor--;
+    if (processor >= 64)
+        return;
     mask = ((size_t)1)<<processor;
 
     //printf("mask(%u) = 0x%08x\n", processor, mask);
@@ -79,12 +79,42 @@ pixie_cpu_set_affinity(unsigned processor)
     int x;
     pthread_t thread = pthread_self();
     cpu_set_t cpuset;
+    cpu_set_t allowed;
+    int count;
+    int chosen = -1;
+    unsigned want;
+    int i;
+
+    /*
+     * Respect the process affinity mask (e.g. when launched under
+     * taskset for sharded scans): 'processor' is interpreted modulo the
+     * number of CPUs the process is allowed to run on, and mapped onto
+     * the allowed set in order. Without a cpuset restriction this is
+     * simply CPU number 'processor'.
+     */
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
+        return;
+    count = CPU_COUNT(&allowed);
+    if (count <= 0)
+        return;
+    want = processor % (unsigned)count;
+    for (i = 0; i < CPU_SETSIZE; i++) {
+        if (CPU_ISSET(i, &allowed)) {
+            if (want == 0) {
+                chosen = i;
+                break;
+            }
+            want--;
+        }
+    }
+    if (chosen < 0)
+        return;
 
     CPU_ZERO(&cpuset);
+    CPU_SET(chosen, &cpuset);
 
-    CPU_SET(processor+1, &cpuset);
-
-    x = pthread_setaffinity_np(thread, sizeof(cpu_set_t), &cpuset);
+    x = pthread_setaffinity_np(thread, sizeof(cpuset), &cpuset);
     if (x != 0) {
         fprintf(stderr, "set_affinity: returned error linux:%d\n", errno);
     }

@@ -1,0 +1,143 @@
+# Masscan optimization for Ubuntu 22.04 / x86_64 / virtio-net VPS (4 vCPU)
+
+Target machine profile (from `ethtool -i eth0`): Ubuntu 22.04, `x86_64`,
+KVM/QEMU `virtio_net` NIC. Stock masscan wastes most of this machine:
+it runs exactly **2 threads** (1 TX + 1 RX) regardless of core count,
+sends every packet with a `sendto()` syscall via libpcap, captures with
+a ~2 MiB buffer at 64 KiB snaplen, and was built `-O2` generic with
+per-packet `assert()` calls. All changes below are semantics-preserving:
+same probes, same SYN cookies, same BlackRock permutation — output must
+be identical at equal zero-drop rates (verify with the golden test).
+
+## One-command setup (recommended)
+
+On a fresh VPS (Ubuntu 22.04, root or sudo):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AamirhosseinN0/masscan-enhanced/master/scripts/setup-vps.sh | sudo bash
+```
+
+This fetches this repo, tunes the kernel/virtio NIC, builds the
+optimized masscan on the machine, runs the rate sweep, and finishes by
+printing `YOUR BEST SWEEP RATE IS: <n> pps` plus the exact commands to
+run your scans. Already inside a clone: `bash scripts/setup-vps.sh`.
+
+## What changed in the code
+
+| File | Change |
+|---|---|
+| `Makefile` | Linux: `-O3 -march=native -mtune=native -DNDEBUG -flto` (was `-O2` generic, asserts on) |
+| `src/rawsock.c` | Snaplen 65536 → 2048 (RX drops >1514 B anyway); `pcap_set_buffer_size(128 MiB)` before activate (non-fatal if refused); **AF_PACKET TX ring** (TPACKET_V2, 16384×2048 B frames, `PACKET_QDISC_BYPASS`) replacing per-packet `pcap_sendpacket` syscalls. Any ring setup failure falls back to libpcap automatically. Escape hatch: `MASSCAN_NO_TXRING=1` |
+| `src/pixie-threads.c` + `src/main.c` | CPU affinity actually enabled (was stubbed out; old code also pinned to `processor+1`, invalid on 4 cores). TX → even CPU, RX → odd CPU, taken modulo the process cpuset so `taskset` sharding works |
+| `src/output.c` | No `fflush(stdout)` per found port unless stdout is a real tty |
+
+New: `scripts/build-vps.sh`, `scripts/vps-tune.sh`, `scripts/run-sharded.sh`.
+
+## Step 1 — build ON the VPS (required: `-march=native`)
+
+```bash
+./scripts/build-vps.sh        # apt deps, make CC=gcc, --selftest, setcap
+```
+
+⚠️ The binary is tied to this CPU generation. Rebuild if the VPS moves
+to a different host type. For a portable binary, replace
+`-march=native` with `-march=x86-64-v3` in the Makefile Linux block.
+
+Note: Windows Defender quarantines the compiled `masscan` ELF when it
+appears on the Windows C: drive — build on the VPS (or in WSL's home
+dir), not on Windows. If scripts arrive with CRLF endings:
+`sed -i 's/\r$//' scripts/*.sh`.
+
+## Step 2 — kernel/virtio tuning (once per boot, or `--persist`)
+
+```bash
+sudo ./scripts/vps-tune.sh --persist
+```
+
+Raises `rmem_max/wmem_max` to 256 MiB (caps the pcap buffer request),
+`netdev_max_backlog`/`budget`, grows virtio rings to driver max, tries
+`combined` queues = nproc (host may refuse single-queue vNICs — fine),
+turns off GRO/GSO/TSO, sets RPS/XPS masks across all vCPUs, spreads
+vNIC IRQs over CPUs 1..N−1.
+
+## Step 3 — find your real (zero-drop) rate: rate sweep
+
+Never trust a guessed `--rate`. Sweep on a range you own/control:
+
+```bash
+for r in 25000 50000 100000 200000 400000; do
+  ip -s link show eth0 | grep -A1 RX:        # note dropped count
+  sudo ./bin/masscan <your-range> -p80 --rate $r --retries 0 \
+       -oL /tmp/sweep-$r.lst
+  ip -s link show eth0 | grep -A1 RX:        # dropped must stay 0
+  grep dropped /proc/net/softnet_stat        # column 3 must stay 0
+done
+```
+
+Your usable rate = highest rate with **zero** drops. If a TX/RX thread
+pins at 100% CPU but drops stay 0, you are CPU-bound (good — the
+optimizations raise this ceiling). If the rate plateaus far below CPU
+saturation, the provider/NIC is policing pps and no code helps further.
+
+On startup look for:
+`[+] if(eth0): AF_PACKET TX ring active` — if absent, it fell back to
+libpcap (check earlier log lines for the reason, or `MASSCAN_NO_TXRING`).
+
+## Step 4 — golden accuracy test (do once, before trusting speed)
+
+```bash
+# Baseline: low rate, retries 3, on a controlled range
+sudo ./bin/masscan <range> -p<ports> --rate 5000 --retries 3 -oL golden.lst
+
+# Optimized config at your swept rate, retries 2
+./scripts/run-sharded.sh <your_zero_drop_rate> test <range> -p<ports>
+
+diff <(sort golden.lst) <(sort test.lst)   # must be empty (modulo hosts that flapped)
+```
+
+Repeat the optimized run 3×; results must be stable and drop-free.
+
+## Step 5 — production runs: 2 shards, all 4 cores
+
+```bash
+./scripts/run-sharded.sh 400000 results 10.0.0.0/8 -p80,443
+# -> results.shard1.lst + results.shard2.lst, merged sorted to results.lst
+```
+
+`run-sharded.sh` pins shard 1 to CPUs 0–1 and shard 2 to CPUs 2–3 via
+`taskset`, splits `--rate`, and gives each shard a disjoint
+`--adapter-port` range (20000–29999 / 30000–39999) so SYN-cookie
+verification demultiplexes responses. It forces `--retries 2` — keep
+retries; dropping them to "go faster" silently loses accuracy on lossy
+paths. Keep `--wait` at the default 10 s.
+
+Scan time estimate: `time = addresses × ports × (retries+1) / rate + wait`.
+
+## Expected speedup (vs stock build, same zero-drop accuracy)
+
+| Config | Typical gain |
+|---|---|
+| Optimized build + tuning only (1 process) | ~1.2–1.5× (more if the stock build was dropping on the small pcap buffer) |
+| + 2 shards (4 threads on 4 vCPU) | ~1.8–2.2× cumulative |
+| + AF_PACKET TX ring (included above; this is the ring's effect) | up to ~3× cumulative when CPU-bound |
+| If provider polices pps first | ~1.0–1.2× — nothing to gain, keep the accuracy anyway |
+
+Ceiling reminder: 60-byte probes ≈ 84 B on the wire incl. preamble/FCS,
+so 500k pps ≈ 336 Mbps, 1M pps ≈ 672 Mbps.
+
+## What was deliberately NOT changed
+
+- **BlackRock rounds stay 14.** Fewer rounds is still a bijection but
+  weakens randomization and can burst traffic into one subnet —
+  practical accuracy loss on lossy paths.
+- **SipHash-24 SYN cookie stays.** Cheapening it lets spoofed
+  SYNACK/RST traffic inject false results.
+- **No PF_RING DNA / DPDK.** Both need a supported physical NIC/driver;
+  virtio-net vNICs cannot use them.
+- **No AF_PACKET RX ring / multi-RX workers.** RX still goes through
+  libpcap (now with a 128 MiB buffer). This is the next lever if the
+  sweep shows RX-bound behavior; it needs `PACKET_FANOUT` fanout to
+  multiple RX threads, which is an architecture change best validated
+  against your VPS with the golden test above.
+- `--banners` remains a separate, slower second phase: scan SYN-only
+  at full rate first, then banner-grab only the live hosts found.

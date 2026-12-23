@@ -23,6 +23,9 @@ size_t pixie_begin_thread(void (*worker_thread)(void*),
 
 void pixie_thread_join(size_t thread_handle);
 
+/* Pin the calling thread to a CPU. 'processor' is 0-based; on Linux it
+ * is taken modulo the CPUs available to the process (sched_getaffinity),
+ * so callers are safe under cgroup/taskset restrictions. */
 void pixie_cpu_set_affinity(unsigned processor);
 void pixie_cpu_raise_priority(void);
 

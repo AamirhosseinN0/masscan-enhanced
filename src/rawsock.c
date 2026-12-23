@@ -41,6 +41,15 @@ static int is_pcap_file = 0;
 #include <net/if.h>
 #include <arpa/inet.h>
 
+#if defined(__linux__)
+#include <linux/if_packet.h>
+#include <linux/if_ether.h>
+#include <poll.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#endif
+
 #else
 #endif
 
@@ -252,6 +261,178 @@ adapter_from_index(unsigned index)
 }
 
 /***************************************************************************
+ * AF_PACKET TX RING (Linux)
+ *
+ * Bypasses the per-packet sendto() syscall in libpcap's pcap_sendpacket()
+ * by filling frames in a mmap'ed kernel TX ring and submitting whole
+ * batches with a single send(). Transmit is single-threaded in masscan
+ * (the TX thread; RX-thread packets are queued through it), matching the
+ * ring's single-producer design.
+ *
+ * Any failure during setup simply leaves the ring disabled and transmit
+ * falls back to libpcap. Set MASSCAN_NO_TXRING=1 to disable it outright.
+ ***************************************************************************/
+#if defined(__linux__)
+#define TXRING_FRAME_SIZE 2048
+#define TXRING_FRAME_COUNT 16384 /* 32 MiB ring */
+
+static int
+rawsock_txring_submit(struct Adapter *adapter)
+{
+    /* A zero-length send on an AF_PACKET TX socket submits all frames
+     * currently marked TP_STATUS_SEND_REQUEST. */
+    if (adapter->tx_fd < 0)
+        return 0;
+    send(adapter->tx_fd, NULL, 0, 0);
+    adapter->tx_queued = 0;
+    return 0;
+}
+
+static int
+rawsock_txring_open(struct Adapter *adapter, const char *ifname)
+{
+    int fd;
+    unsigned ifindex;
+    struct sockaddr_ll sll;
+    struct tpacket_req req;
+    void *ring;
+    int one = 1;
+    int is_ethernet = (adapter->link_type == 1);
+
+    if (getenv("MASSCAN_NO_TXRING") != NULL) {
+        LOG(1, "[-] if(%s): AF_PACKET TX ring disabled by MASSCAN_NO_TXRING\n", ifname);
+        return 0;
+    }
+
+    ifindex = if_nametoindex(ifname);
+    if (ifindex == 0) {
+        LOG(1, "[-] if(%s): AF_PACKET TX ring: no ifindex, using libpcap TX\n", ifname);
+        return 0;
+    }
+
+    fd = socket(AF_PACKET,
+                is_ethernet ? SOCK_RAW : SOCK_DGRAM,
+                htons(is_ethernet ? ETH_P_ALL : ETH_P_IP));
+    if (fd < 0) {
+        LOG(1, "[-] if(%s): AF_PACKET TX ring: socket() failed: %s, using libpcap TX\n",
+            ifname, strerror(errno));
+        return 0;
+    }
+
+    memset(&sll, 0, sizeof(sll));
+    sll.sll_family = AF_PACKET;
+    sll.sll_protocol = htons(is_ethernet ? ETH_P_ALL : ETH_P_IP);
+    sll.sll_ifindex = (int)ifindex;
+    if (bind(fd, (struct sockaddr*)&sll, sizeof(sll)) != 0) {
+        LOG(1, "[-] if(%s): AF_PACKET TX ring: bind() failed: %s, using libpcap TX\n",
+            ifname, strerror(errno));
+        close(fd);
+        return 0;
+    }
+
+    /* Bypass the generic qdisc: frames go straight to the driver
+     * (important on virtio, where qdisc lock contention caps pps). */
+    setsockopt(fd, SOL_PACKET, PACKET_QDISC_BYPASS, &one, sizeof(one));
+
+    /* Explicitly select the V2 ring interface before creating the ring;
+     * do not rely on the kernel default frame-header layout. */
+    {
+        int version = TPACKET_V2;
+        if (setsockopt(fd, SOL_PACKET, PACKET_VERSION, &version, sizeof(version)) != 0) {
+            LOG(1, "[-] if(%s): AF_PACKET TX ring: PACKET_VERSION V2 failed: %s, using libpcap TX\n",
+                ifname, strerror(errno));
+            close(fd);
+            return 0;
+        }
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.tp_block_size = TXRING_FRAME_SIZE * TXRING_FRAME_COUNT;
+    req.tp_block_nr = 1;
+    req.tp_frame_size = TXRING_FRAME_SIZE;
+    req.tp_frame_nr = TXRING_FRAME_COUNT;
+    if (setsockopt(fd, SOL_PACKET, PACKET_TX_RING, &req, sizeof(req)) != 0) {
+        LOG(1, "[-] if(%s): AF_PACKET TX ring: PACKET_TX_RING failed: %s, using libpcap TX\n",
+            ifname, strerror(errno));
+        close(fd);
+        return 0;
+    }
+
+    ring = mmap(NULL, req.tp_block_size, PROT_READ | PROT_WRITE,
+                MAP_SHARED, fd, 0);
+    if (ring == MAP_FAILED) {
+        LOG(1, "[-] if(%s): AF_PACKET TX ring: mmap() failed: %s, using libpcap TX\n",
+            ifname, strerror(errno));
+        close(fd);
+        return 0;
+    }
+
+    adapter->tx_ring = ring;
+    adapter->tx_ring_frames = ring;
+    adapter->tx_fd = fd;
+    adapter->tx_frame_idx = 0;
+    adapter->tx_frame_nr = TXRING_FRAME_COUNT;
+    adapter->tx_queued = 0;
+
+    LOG(1, "[+] if(%s): AF_PACKET TX ring active (%u frames x %u bytes)\n",
+        ifname, TXRING_FRAME_COUNT, TXRING_FRAME_SIZE);
+    return 1;
+}
+
+/* Returns 1 if the packet was placed in the ring, 0 to fall back to
+ * libpcap for this packet (oversize or ring wedged). */
+static int
+rawsock_txring_send(struct Adapter *adapter,
+                    const unsigned char *packet,
+                    unsigned length,
+                    unsigned flush)
+{
+    unsigned char *frame;
+    struct tpacket2_hdr *hdr;
+    int tries;
+
+    if (adapter->tx_ring == NULL)
+        return 0;
+    if (length > TXRING_FRAME_SIZE - TPACKET2_HDRLEN)
+        return 0; /* oversize: let libpcap handle it */
+
+    frame = (unsigned char*)adapter->tx_ring
+          + (size_t)adapter->tx_frame_idx * TXRING_FRAME_SIZE;
+    hdr = (struct tpacket2_hdr*)frame;
+
+    if (hdr->tp_status != TP_STATUS_AVAILABLE) {
+        /* Wait for the kernel to reclaim a frame. */
+        struct pollfd pfd;
+        pfd.fd = adapter->tx_fd;
+        pfd.events = POLLOUT;
+        for (tries = 0; tries < 100; tries++) {
+            if (hdr->tp_status == TP_STATUS_AVAILABLE)
+                break;
+            rawsock_txring_submit(adapter);
+            pfd.revents = 0;
+            poll(&pfd, 1, 10);
+        }
+        if (hdr->tp_status != TP_STATUS_AVAILABLE)
+            return 0; /* wedged: fall back for this packet */
+    }
+
+    memcpy(frame + TPACKET2_HDRLEN, packet, length);
+    hdr->tp_len = length;
+    hdr->tp_status = TP_STATUS_SEND_REQUEST;
+
+    adapter->tx_frame_idx++;
+    if (adapter->tx_frame_idx >= adapter->tx_frame_nr)
+        adapter->tx_frame_idx = 0;
+    adapter->tx_queued++;
+
+    if (flush || adapter->tx_queued >= 256)
+        rawsock_txring_submit(adapter);
+
+    return 1;
+}
+#endif /* __linux__ */
+
+/***************************************************************************
  * Some methods of transmit queue multiple packets in a buffer then
  * send all queued packets at once. At the end of a scan, we might have
  * some pending packets that haven't been transmitted yet. Therefore,
@@ -260,6 +441,10 @@ adapter_from_index(unsigned index)
 void
 rawsock_flush(struct Adapter *adapter)
 {
+#if defined(__linux__)
+    if (adapter->tx_ring != NULL)
+        rawsock_txring_submit(adapter);
+#endif
     if (adapter->sendq) {
         PCAP.sendqueue_transmit(adapter->pcap, adapter->sendq, 0);
 
@@ -328,6 +513,15 @@ rawsock_send_packet(
 
         return 0;
     }
+
+    /* AF_PACKET TX RING (Linux): batched, no per-packet syscall */
+#if defined(__linux__)
+    if (adapter->tx_ring != NULL) {
+        if (rawsock_txring_send(adapter, packet, length, flush) > 0)
+            return 0;
+        /* oversize/wedged packet: fall through to libpcap for this one */
+    }
+#endif
 
     /* LIBPCAP */
     if (adapter->pcap)
@@ -732,7 +926,7 @@ rawsock_init_adapter(const char *adapter_name,
         if (adapter->pcap == NULL) {
             adapter->pcap = PCAP.open_live(
                         adapter_name,           /* interface name */
-                        65536,                  /* max packet size */
+                        2048,                   /* max packet size (RX drops >1514 anyway) */
                         8,                      /* promiscuous mode */
                         1000,                   /* read timeout in milliseconds */
                         errbuf);
@@ -745,7 +939,10 @@ rawsock_init_adapter(const char *adapter_name,
                 return 0;
             }
         } else {
-            err = PCAP.set_snaplen(adapter->pcap, 65536);
+            /* Snaplen 2048: the receive loop drops packets over 1514
+             * bytes, so capturing 64 KiB only wastes ring space and
+             * copy time per packet. */
+            err = PCAP.set_snaplen(adapter->pcap, 2048);
             if (err) {
                 PCAP.perror(adapter->pcap, "if: set_snaplen");
                 goto pcap_error;
@@ -767,6 +964,20 @@ rawsock_init_adapter(const char *adapter_name,
             if (err) {
                 PCAP.perror(adapter->pcap, "if: set_immediate_mode");
                 goto pcap_error;
+            }
+
+            /* Large capture ring: the default libpcap buffer (~2 MiB)
+             * drops packets during bursts long before the CPU is the
+             * bottleneck. 128 MiB here, capped by net.core.rmem_max
+             * (raised by scripts/vps-tune.sh). Non-fatal on failure:
+             * old libpcap just keeps its default buffer. */
+            err = PCAP.set_buffer_size(adapter->pcap, 128 * 1024 * 1024);
+            if (err < 0) {
+                LOG(1, "[-] if(%s): set_buffer_size(128MiB) failed: %s (continuing with default buffer)\n",
+                    adapter_name, PCAP.geterr(adapter->pcap));
+            } else if (err > 0) {
+                LOG(2, "[-] if(%s): set_buffer_size warning: %s\n",
+                    adapter_name, PCAP.geterr(adapter->pcap));
             }
 
             /* If errors happen, they aren't likely to happen above, but will
@@ -812,6 +1023,16 @@ rawsock_init_adapter(const char *adapter_name,
         }
 
     }
+
+    /*----------------------------------------------------------------
+     * AF_PACKET TX RING (Linux): replaces per-packet pcap_sendpacket
+     * syscalls with a mmap'ed batch transmit ring. Failure anywhere
+     * leaves adapter->tx_ring NULL and transmit uses libpcap as before.
+     *----------------------------------------------------------------*/
+#if defined(__linux__)
+    if (!is_pcap_file && adapter->link_type != -1)
+        rawsock_txring_open(adapter, adapter_name);
+#endif
 
     /*----------------------------------------------------------------
      * PORTABILITY: WINDOWS

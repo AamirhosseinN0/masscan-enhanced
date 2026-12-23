@@ -46,6 +46,11 @@
 #include <limits.h>
 #include <ctype.h>
 #include <string.h>
+#if defined(WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 /* Put this at the bottom of the include lists because of warnings */
 #include "util-safefunc.h"
@@ -794,7 +799,22 @@ output_report_status(struct Output *out, time_t timestamp, int status,
                     "                                          ");
 
         fprintf(stdout, "\n");
-        fflush(stdout);
+        /* Flushing on every hit costs a write syscall per result when
+         * responses stream back fast. It is only needed so interactive
+         * output appears promptly on a real terminal; files and pipes
+         * are fully buffered and will be flushed in large chunks. */
+        {
+            static int stdout_is_tty = -1;
+            if (stdout_is_tty < 0) {
+#if defined(WIN32)
+                stdout_is_tty = _isatty(_fileno(stdout)) ? 1 : 0;
+#else
+                stdout_is_tty = isatty(STDOUT_FILENO) ? 1 : 0;
+#endif
+            }
+            if (stdout_is_tty)
+                fflush(stdout);
+        }
 
     } else if (fp == NULL) {
         ERRMSG("no output file, use `--output-filename <filename>` to set one\n");

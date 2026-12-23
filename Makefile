@@ -39,7 +39,13 @@ else
 LIBS = -lm -lrt -ldl -lpthread
 endif
 INCLUDES =
-FLAGS2 = 
+# Optimized Linux build (x86_64 VPS, built on the target machine):
+# -O3 + native arch tuning, LTO across all objects, NDEBUG drops the
+# per-packet assert() calls in the hot path. Semantics are unchanged.
+# NOTE: -march=native ties the binary to this CPU generation; rebuild
+# on the VPS itself (see scripts/build-vps.sh). If the binary must run
+# on other machines, replace -march=native with -march=x86-64-v3.
+FLAGS2 = -O3 -march=native -mtune=native -DNDEBUG -flto
 endif
 
 # MAC OS X
@@ -98,7 +104,7 @@ endif
 
 
 DEFINES = 
-CFLAGS = -g -ggdb $(FLAGS2) $(INCLUDES) $(DEFINES) -Wall -O2
+CFLAGS = -g -ggdb $(FLAGS2) $(INCLUDES) $(DEFINES) -Wall $(if $(FLAGS2),,-O2)
 .SUFFIXES: .c .cpp
 
 all: bin/masscan 

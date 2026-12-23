@@ -11,6 +11,15 @@ struct Adapter
     unsigned vlan_id;
     double pt_start;
     int link_type;
+
+    /* AF_PACKET TX ring (Linux only; unused/NULL elsewhere or on failure,
+     * in which case transmit falls back to libpcap pcap_sendpacket) */
+    void *tx_ring;          /* mmap'ed ring base, or NULL */
+    void *tx_ring_frames;   /* same as tx_ring, kept for clarity */
+    int tx_fd;              /* AF_PACKET socket, -1 if none */
+    unsigned tx_frame_idx;  /* next frame to fill */
+    unsigned tx_frame_nr;   /* number of frames in ring */
+    unsigned tx_queued;     /* frames in SEND_REQUEST state */
 };
 
 

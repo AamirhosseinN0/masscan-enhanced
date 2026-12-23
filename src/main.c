@@ -231,6 +231,14 @@ transmit_thread(void *v) /*aka. scanning_thread() */
     pixie_usleep(1000000);
     LOG(1, "[+] starting transmit thread #%u\n", parms->nic_index);
 
+    /* Pin this thread to an even-numbered CPU (receive threads use odd
+     * CPUs), so TX/RX don't bounce across cores and evict each other's
+     * caches. Under taskset (sharded runs) the mapping is taken modulo
+     * the allowed CPUs. */
+    if (pixie_cpu_get_count() > 1) {
+        pixie_cpu_set_affinity(parms->nic_index * 2);
+    }
+
     /* export a pointer to this variable outside this threads so
      * that the 'status' system can print the rate of syns we are
      * sending */
@@ -572,8 +580,7 @@ receive_thread(void *v)
             cpu -= cpu_count;
             cpu++;
         }
-        //TODO:
-        //pixie_cpu_set_affinity(cpu);
+        pixie_cpu_set_affinity(cpu);
     }
 
     /*
