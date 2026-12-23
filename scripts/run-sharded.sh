@@ -56,8 +56,30 @@ $TASKSET $C2 "$BIN" \
     "${SRCARGS2[@]}" "$@" &
 PID2=$!
 
+# --- combined-speed monitor ----------------------------------------------
+# Each masscan prints only its OWN rate on its status line. This monitor
+# samples the NIC TX packet counter every 2s and prints the true combined
+# wire rate of BOTH shards (target: $RATE pps total).
+IFACE_DET="$(ip route show default 2>/dev/null | awk '{print $5; exit}')"
+IFACE_DET="${IFACE_DET:-eth0}"
+tx_now() { ip -s link show dev "$IFACE_DET" 2>/dev/null | awk '/TX:/{getline; print $2; exit}'; }
+(
+    prev="$(tx_now)"; prevns="$(date +%s%N)"
+    while kill -0 "$PID1" 2>/dev/null || kill -0 "$PID2" 2>/dev/null; do
+        sleep 2
+        cur="$(tx_now)"; ns="$(date +%s%N)"
+        dt=$(( (ns - prevns) / 1000000000 ))
+        if [ -n "${cur:-}" ] && [ -n "${prev:-}" ] && [ "$dt" -ge 1 ]; then
+            echo "[run-sharded] combined speed (both shards): $(( (cur - prev) / dt )) pps   (target total: $RATE pps)"
+        fi
+        prev="$cur"; prevns="$ns"
+    done
+) &
+MONITOR_PID=$!
+
 RC1=0; wait "$PID1" || RC1=$?
 RC2=0; wait "$PID2" || RC2=$?
+kill "$MONITOR_PID" 2>/dev/null || true
 
 # Shards cover disjoint targets; a sorted union is a valid result file.
 sort -u "${PREFIX}.shard1.lst" "${PREFIX}.shard2.lst" > "${PREFIX}.lst" 2>/dev/null || true
