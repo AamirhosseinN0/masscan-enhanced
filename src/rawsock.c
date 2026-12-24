@@ -281,9 +281,28 @@ rawsock_txring_submit(struct Adapter *adapter)
 {
     /* A zero-length send on an AF_PACKET TX socket submits all frames
      * currently marked TP_STATUS_SEND_REQUEST. */
+    ssize_t r;
     if (adapter->tx_fd < 0)
         return 0;
-    send(adapter->tx_fd, NULL, 0, 0);
+    r = send(adapter->tx_fd, NULL, 0, 0);
+    if (r < 0) {
+        adapter->tx_submit_fails++;
+        if (adapter->tx_submit_fails == 1) {
+            LOG(1, "[-] if: AF_PACKET TX ring submit failed: %s\n", strerror(errno));
+        }
+        if (adapter->tx_submit_fails >= 3) {
+            /* Ring is not accepting packets on this kernel/NIC combo:
+             * disable it and let transmit fall back to libpcap. */
+            LOG(1, "[-] if: AF_PACKET TX ring disabled (repeated submit failures), using libpcap TX\n");
+            close(adapter->tx_fd);
+            adapter->tx_fd = -1;
+            adapter->tx_ring = NULL;
+            adapter->tx_queued = 0;
+            return 0;
+        }
+        return 0;
+    }
+    adapter->tx_submit_fails = 0;
     adapter->tx_queued = 0;
     return 0;
 }

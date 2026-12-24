@@ -20,6 +20,7 @@ struct Adapter
     unsigned tx_frame_idx;  /* next frame to fill */
     unsigned tx_frame_nr;   /* number of frames in ring */
     unsigned tx_queued;     /* frames in SEND_REQUEST state */
+    unsigned tx_submit_fails; /* consecutive submit failures (auto-fallback) */
 };
 
 
