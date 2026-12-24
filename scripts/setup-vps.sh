@@ -24,7 +24,9 @@
 #   INSTALL_DIR  clone destination    (default: /opt/masscan-enhanced)
 #   TARGET       sweep target range   (default: this VPS's own subnet)
 #   RATES        sweep rates to try   (default: 25000 50000 100000 200000 400000 800000)
-#   SKIP_TUNE=1 / SKIP_SWEEP=1        skip those steps
+#   SKIP_TUNE=1 / SKIP_SWEEP=1        skip those steps (the sweep is also
+#                                     asked about interactively, default No)
+#   RUN_SWEEP=1                       run the sweep without asking
 # =============================================================================
 set -uo pipefail
 
@@ -121,11 +123,33 @@ $SUDO setcap cap_net_raw+eip bin/masscan 2>/dev/null || warn "setcap failed; run
 log "build OK: $REPO_DIR/bin/masscan"
 echo "[setup] MASSCAN INSTALLED"
 
-# ---------------------------------------------------------------- step 4: rate sweep
+# ---------------------------------------------------------------- step 4: rate sweep (asked first, default: skip)
 BEST=0
-if [ "${SKIP_SWEEP:-0}" != "1" ]; then
-    RATES="${RATES:-25000 50000 100000 200000 400000 800000}"
-    SWEEP_SECS="${SWEEP_SECS:-20}"
+SWEEP_DONE=0
+RATES="${RATES:-25000 50000 100000 200000 400000 800000}"
+SWEEP_SECS="${SWEEP_SECS:-20}"
+RUN_SWEEP_NOW=0
+if [ "${SKIP_SWEEP:-0}" = "1" ]; then
+    log "sweep skipped (SKIP_SWEEP=1)"
+elif [ "${RUN_SWEEP:-0}" = "1" ]; then
+    RUN_SWEEP_NOW=1
+else
+    # Ask on the terminal. NB: when this script is piped via curl, stdin
+    # IS the script stream, so the answer must be read from /dev/tty.
+    # No tty (non-interactive run) means: skip the sweep.
+    ans=""
+    if [ -r /dev/tty ]; then
+        printf "Run the packet-drop rate sweep? (tests rates [%s], ~%ss each, max ~2 min) [y/N] " "$RATES" "$SWEEP_SECS" > /dev/tty
+        read -r ans < /dev/tty || ans=""
+    fi
+    case "$ans" in
+        y|Y|yes|YES) RUN_SWEEP_NOW=1 ;;
+        *) log "sweep skipped — run it later anytime with: RUN_SWEEP=1 bash scripts/setup-vps.sh" ;;
+    esac
+fi
+
+if [ "$RUN_SWEEP_NOW" = "1" ]; then
+    SWEEP_DONE=1
     log "rate sweep: target=$TARGET iface=$IFACE rates=[$RATES] (${SWEEP_SECS}s each)"
     log "sweep stops at the first rate that drops a single packet"
 
@@ -163,8 +187,6 @@ if [ "${SKIP_SWEEP:-0}" != "1" ]; then
         fi
     done
     echo "sweep results saved to $REPO_DIR/sweep-results.txt"
-else
-    log "sweep skipped (SKIP_SWEEP=1)"
 fi
 
 # ---------------------------------------------------------------- step 5: report
@@ -182,8 +204,21 @@ if [ "$BEST" -gt 0 ]; then
     echo "Run it like this (all cores, recommended):"
     echo "  cd $REPO_DIR && bash scripts/run-sharded.sh $BEST results <TARGET-RANGE> -p80,443"
 else
-    echo "YOUR BEST SWEEP RATE IS: none found clean — even the lowest rate dropped packets."
-    echo "Try manual low rates first, e.g.:  RATES='5000 10000 25000' bash scripts/setup-vps.sh"
-    echo "Or check: link saturated? provider policing pps? other traffic on the box?"
+    if [ "$SWEEP_DONE" = "1" ]; then
+        echo "YOUR BEST SWEEP RATE IS: none found clean — even the lowest rate dropped packets."
+        echo "Try manual low rates first, e.g.:  RATES='5000 10000 25000' RUN_SWEEP=1 bash scripts/setup-vps.sh"
+        echo "Or check: link saturated? provider policing pps? other traffic on the box?"
+    else
+        echo "RATE SWEEP SKIPPED — no measured best rate (by your choice)."
+        echo "Start conservative (e.g. --rate 100000) and validate with the golden test"
+        echo "in OPTIMIZATION-VPS.md before going faster. Run the sweep anytime with:"
+        echo "  RUN_SWEEP=1 bash scripts/setup-vps.sh"
+        echo ""
+        echo "Run it like this (single process):"
+        echo "  $REPO_DIR/bin/masscan <TARGET-RANGE> -p80,443 --rate 100000 --retries 2 -oL results.lst"
+        echo ""
+        echo "Run it like this (all cores, recommended):"
+        echo "  cd $REPO_DIR && bash scripts/run-sharded.sh 100000 results <TARGET-RANGE> -p80,443"
+    fi
 fi
 echo "==============================================================="
