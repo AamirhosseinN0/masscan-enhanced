@@ -284,11 +284,19 @@ rawsock_txring_submit(struct Adapter *adapter)
     ssize_t r;
     if (adapter->tx_fd < 0)
         return 0;
-    r = send(adapter->tx_fd, NULL, 0, 0);
+    {
+        struct sockaddr_ll dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sll_family = AF_PACKET;
+        dst.sll_protocol = htons(adapter->tx_protocol);
+        dst.sll_ifindex = adapter->tx_ifindex;
+        r = sendto(adapter->tx_fd, NULL, 0, 0,
+                   (struct sockaddr*)&dst, sizeof(dst));
+    }
     if (r < 0) {
         adapter->tx_submit_fails++;
         if (adapter->tx_submit_fails == 1) {
-            LOG(1, "[-] if: AF_PACKET TX ring submit failed: %s\n", strerror(errno));
+            LOG(0, "[-] if: AF_PACKET TX ring submit failed: %s\n", strerror(errno));
         }
         if (adapter->tx_submit_fails >= 3) {
             /* Ring is not accepting packets on this kernel/NIC combo:
@@ -389,6 +397,8 @@ rawsock_txring_open(struct Adapter *adapter, const char *ifname)
     adapter->tx_ring = ring;
     adapter->tx_ring_frames = ring;
     adapter->tx_fd = fd;
+    adapter->tx_ifindex = (int)ifindex;
+    adapter->tx_protocol = is_ethernet ? ETH_P_ALL : ETH_P_IP; /* host order; htons() at use */
     adapter->tx_frame_idx = 0;
     adapter->tx_frame_nr = TXRING_FRAME_COUNT;
     adapter->tx_queued = 0;

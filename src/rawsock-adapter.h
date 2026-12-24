@@ -17,6 +17,8 @@ struct Adapter
     void *tx_ring;          /* mmap'ed ring base, or NULL */
     void *tx_ring_frames;   /* same as tx_ring, kept for clarity */
     int tx_fd;              /* AF_PACKET socket, -1 if none */
+    int tx_ifindex;         /* bind ifindex for ring submit (sendto) */
+    unsigned short tx_protocol; /* bind protocol, host order (ETH_P_*) */
     unsigned tx_frame_idx;  /* next frame to fill */
     unsigned tx_frame_nr;   /* number of frames in ring */
     unsigned tx_queued;     /* frames in SEND_REQUEST state */
