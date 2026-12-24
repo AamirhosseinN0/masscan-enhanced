@@ -138,6 +138,31 @@ else
     echo "strace NOT installed (install: apt-get install -y strace)"
 fi
 
+hdr "TEST 6: minimal canonical ring sender variants (ringtest)"
+# Independent minimal sender (kernel-selftest style). Variants:
+# bypass on/off x single-block(32MiB)/multi-block ring geometry.
+# Sniffs its own wire bytes and waits for the gateway ARP reply.
+if command -v gcc >/dev/null 2>&1; then
+    if gcc -O2 -Wall -o /tmp/ringtest scripts/ringtest.c 2>&1; then
+        echo "ringtest compiled OK"
+        OURIP="$(ip -o -4 addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+        OURMAC="$(cat /sys/class/net/$IFACE/address 2>/dev/null)"
+        if [ -n "$GW" ] && [ -n "$OURIP" ] && [ -n "$OURMAC" ]; then
+            for cfg in "1 single" "0 single" "0 multi" "1 multi"; do
+                rb="${cfg%% *}"; rl="${cfg##* }"
+                echo "--- ringtest bypass=$rb layout=$rl (iface=$IFACE gw=$GW ourip=$OURIP mac=$OURMAC) ---"
+                timeout -k 2 15 $SUDO /tmp/ringtest "$IFACE" "$GW" "$OURIP" "$OURMAC" "$rb" "$rl" 2>&1 || true
+            done
+        else
+            echo "cannot determine gw/ourip/mac for ringtest (GW=$GW OURIP=$OURIP OURMAC=$OURMAC)"
+        fi
+    else
+        echo "ringtest COMPILE FAILED"
+    fi
+else
+    echo "gcc NOT installed"
+fi
+
 hdr "KERNEL LOG TAIL"
 $SUDO dmesg 2>/dev/null | tail -25 || echo "dmesg not available"
 
