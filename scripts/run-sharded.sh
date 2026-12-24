@@ -39,18 +39,18 @@ SRCARGS1=(); SRCARGS2=()
 [ -n "${SRC1:-}" ] && SRCARGS1=(--source-ip "$SRC1")
 [ -n "${SRC2:-}" ] && SRCARGS2=(--source-ip "$SRC2")
 
-echo "[+] shard 1/2: cpus=$C1 rate=$RATE1 ports=20000-29999 -> ${PREFIX}.shard1.lst"
-echo "[+] shard 2/2: cpus=$C2 rate=$RATE2 ports=30000-39999 -> ${PREFIX}.shard2.lst"
+echo "[+] shard 1/2: cpus=$C1 rate=$RATE1 ports=16384-32767 -> ${PREFIX}.shard1.lst"
+echo "[+] shard 2/2: cpus=$C2 rate=$RATE2 ports=32768-49151 -> ${PREFIX}.shard2.lst"
 
 $TASKSET $C1 "$BIN" \
-    --shard 1/2 --rate "$RATE1" --adapter-port 20000-29999 \
+    --shard 1/2 --rate "$RATE1" --adapter-port 16384-32767 \
     --retries 2 --output-format list \
     --output-filename "${PREFIX}.shard1.lst" \
     "${SRCARGS1[@]}" "$@" &
 PID1=$!
 
 $TASKSET $C2 "$BIN" \
-    --shard 2/2 --rate "$RATE2" --adapter-port 30000-39999 \
+    --shard 2/2 --rate "$RATE2" --adapter-port 32768-49151 \
     --retries 2 --output-format list \
     --output-filename "${PREFIX}.shard2.lst" \
     "${SRCARGS2[@]}" "$@" &

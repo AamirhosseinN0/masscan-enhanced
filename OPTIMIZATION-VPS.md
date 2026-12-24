@@ -106,7 +106,7 @@ Repeat the optimized run 3×; results must be stable and drop-free.
 
 `run-sharded.sh` pins shard 1 to CPUs 0–1 and shard 2 to CPUs 2–3 via
 `taskset`, splits `--rate`, and gives each shard a disjoint
-`--adapter-port` range (20000–29999 / 30000–39999) so SYN-cookie
+`--adapter-port` range (16384–32767 / 32768–49151 (16384 ports each — masscan requires the source-port range size to be a power of two)) so SYN-cookie
 verification demultiplexes responses. It forces `--retries 2` — keep
 retries; dropping them to "go faster" silently loses accuracy on lossy
 paths. Keep `--wait` at the default 10 s.
