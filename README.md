@@ -12,6 +12,14 @@ Optional — sweep against your own range instead of the default (the VPS's own 
 curl -fsSL https://raw.githubusercontent.com/AamirhosseinN0/masscan-enhanced/master/scripts/setup-vps.sh -o /tmp/setup-vps.sh && sudo TARGET=<YOUR-RANGE> bash /tmp/setup-vps.sh
 ```
 
+**Faster scans — run sharded (two processes, all cores):**
+
+```bash
+bash scripts/run-sharded.sh 400000 results 10.0.0.0/8 -p80,443
+```
+
+This runs two masscan processes at once (each at half the total rate, pinned to separate CPU pairs, `--shard 1/2` + `2/2`, disjoint source-port ranges) and merges the results into `results.lst`, with a live combined-speed readout. Replace `400000` with your swept zero-drop rate (from `best-rate.txt`) and the range/ports with yours.
+
 Details (optimizations, rate sweep, golden accuracy test, sharded runs): see [OPTIMIZATION-VPS.md](OPTIMIZATION-VPS.md).
 
 ---
