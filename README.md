@@ -1,3 +1,21 @@
+## Quick start — optimized build for Ubuntu 22.04 / x86_64 / virtio-net VPS (4 vCPU)
+
+Run **one command** on a fresh VPS (as root) — it fetches this repo, tunes the kernel/NIC, builds the optimized masscan on that machine, runs a zero-drop rate sweep, and prints `YOUR BEST SWEEP RATE IS: <n> pps` with the exact run commands:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AamirhosseinN0/masscan-enhanced/master/scripts/setup-vps.sh | sudo bash
+```
+
+Optional — sweep against your own range instead of the default (the VPS's own subnet):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AamirhosseinN0/masscan-enhanced/master/scripts/setup-vps.sh -o /tmp/setup-vps.sh && sudo TARGET=<YOUR-RANGE> bash /tmp/setup-vps.sh
+```
+
+Details (optimizations, rate sweep, golden accuracy test, sharded runs): see [OPTIMIZATION-VPS.md](OPTIMIZATION-VPS.md).
+
+---
+
 [![unittests](https://github.com/robertdavidgraham/masscan/actions/workflows/unittests.yml/badge.svg?branch=master)](https://github.com/robertdavidgraham/masscan/actions/workflows/unittests.yml/?branch=master)
 
 # MASSCAN: Mass IP port scanner
