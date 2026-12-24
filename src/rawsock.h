@@ -110,6 +110,14 @@ int rawsock_is_adapter_names_equal(const char *lhs, const char *rhs);
 void
 rawsock_flush(struct Adapter *adapter);
 
+/**
+ * Disable the AF_PACKET TX ring at runtime (transparent libpcap
+ * fallback). Returns 1 if a ring was active and is now disabled.
+ * Used to self-heal on kernels that silently drop TX-ring frames.
+ */
+int
+rawsock_disable_txring(struct Adapter *adapter);
+
 int rawsock_send_packet(
     struct Adapter *adapter,
     const unsigned char *packet,

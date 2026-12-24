@@ -470,7 +470,38 @@ rawsock_txring_send(struct Adapter *adapter,
 
     return 1;
 }
+
+/* Disable the TX ring at runtime (used when the kernel silently drops
+ * ring frames: submit succeeds but nothing reaches the wire, so ARP
+ * times out). Returns 1 if a ring was active and is now disabled;
+ * transmit transparently falls back to libpcap from here on. */
+int
+rawsock_disable_txring(struct Adapter *adapter)
+{
+    if (adapter == NULL || adapter->tx_ring == NULL)
+        return 0;
+    munmap(adapter->tx_ring,
+           (size_t)TXRING_FRAME_SIZE * TXRING_FRAME_COUNT);
+    adapter->tx_ring = NULL;
+    adapter->tx_ring_frames = NULL;
+    if (adapter->tx_fd >= 0) {
+        close(adapter->tx_fd);
+        adapter->tx_fd = -1;
+    }
+    adapter->tx_queued = 0;
+    adapter->tx_frame_idx = 0;
+    return 1;
+}
 #endif /* __linux__ */
+
+#if !defined(__linux__)
+int
+rawsock_disable_txring(struct Adapter *adapter)
+{
+    (void)adapter;
+    return 0;
+}
+#endif
 
 /***************************************************************************
  * Some methods of transmit queue multiple packets in a buffer then

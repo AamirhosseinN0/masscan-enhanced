@@ -186,6 +186,21 @@ masscan_initialize_adapter(
                         *source_mac,
                         router_ipv4,
                         router_mac_ipv4);
+                if (macaddress_is_zero(*router_mac_ipv4)
+                        && rawsock_disable_txring(masscan->nic[index].adapter)) {
+                    /* Some kernel/NIC combinations silently drop every
+                     * AF_PACKET TX-ring frame (submit succeeds, nothing
+                     * reaches the wire), so ARP times out even though
+                     * libpcap transmit works. The ring is now disabled;
+                     * retry the resolve once via libpcap TX. */
+                    LOG(0, "[-] if(%s): ARP timed out via AF_PACKET TX ring; TX ring disabled, retrying ARP via libpcap TX\n", ifname);
+                    stack_arp_resolve(
+                            masscan->nic[index].adapter,
+                            adapter_ip,
+                            *source_mac,
+                            router_ipv4,
+                            router_mac_ipv4);
+                }
             }
             
             fmt = macaddress_fmt(*router_mac_ipv4);
