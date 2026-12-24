@@ -8,7 +8,8 @@
 #
 # What it does, in order:
 #   1. FETCH   installs git if needed, clones/updates this repo from GitHub
-#              into /opt/masscan-enhanced, then re-runs itself from the clone
+#              into ./masscan-enhanced under the current folder, then re-runs
+#              itself from the clone (everything stays in that folder)
 #   2. TUNING  kernel + virtio tuning (scripts/vps-tune.sh --persist)
 #   3. BUILD   compiles the optimized masscan ON this machine (-march=native),
 #              runs --selftest, sets cap_net_raw
@@ -21,7 +22,8 @@
 # Environment knobs:
 #   REPO_URL     repo to clone        (default: AamirhosseinN0/masscan-enhanced)
 #   BRANCH       branch to clone      (default: master)
-#   INSTALL_DIR  clone destination    (default: /opt/masscan-enhanced)
+#   INSTALL_DIR  clone destination    (default: $PWD/masscan-enhanced, i.e.
+#                                     a folder inside the directory you run from)
 #   TARGET       sweep target range   (default: this VPS's own subnet)
 #   RATES        sweep rates to try   (default: 25000 50000 100000 200000 400000 800000)
 #   SKIP_TUNE=1 / SKIP_SWEEP=1        skip those steps (the sweep is also
@@ -32,7 +34,7 @@ set -uo pipefail
 
 REPO_URL="${REPO_URL:-https://github.com/AamirhosseinN0/masscan-enhanced.git}"
 BRANCH="${BRANCH:-master}"
-INSTALL_DIR="${INSTALL_DIR:-/opt/masscan-enhanced}"
+INSTALL_DIR="${INSTALL_DIR:-$PWD/masscan-enhanced}"
 
 log()  { echo "[setup] $*"; }
 warn() { echo "[setup][warn] $*"; }
@@ -166,7 +168,7 @@ if [ "$RUN_SWEEP_NOW" = "1" ]; then
         start="$(date +%s)"
         timeout -k 2 "$SWEEP_SECS" $SUDO ./bin/masscan "$TARGET" -p1-65535 \
             --rate "$r" --retries 0 --wait 0 \
-            -oL "/tmp/masscan-sweep-$r.lst" >"/tmp/masscan-sweep-$r.log" 2>&1
+            -oL "$REPO_DIR/.sweep-$r.lst" >"$REPO_DIR/.sweep-$r.log" 2>&1
         rc=$?
         dur=$(( $(date +%s) - start ))
         a_soft="$(softnet_dropped)"; a_link="$(link_dropped)"
