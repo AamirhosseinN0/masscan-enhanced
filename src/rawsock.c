@@ -346,21 +346,9 @@ rawsock_txring_open(struct Adapter *adapter, const char *ifname)
         return 0;
     }
 
-    memset(&sll, 0, sizeof(sll));
-    sll.sll_family = AF_PACKET;
-    sll.sll_protocol = htons(is_ethernet ? ETH_P_ALL : ETH_P_IP);
-    sll.sll_ifindex = (int)ifindex;
-    if (bind(fd, (struct sockaddr*)&sll, sizeof(sll)) != 0) {
-        LOG(1, "[-] if(%s): AF_PACKET TX ring: bind() failed: %s, using libpcap TX\n",
-            ifname, strerror(errno));
-        close(fd);
-        return 0;
-    }
-
-    /* Bypass the generic qdisc: frames go straight to the driver
-     * (important on virtio, where qdisc lock contention caps pps). */
-    setsockopt(fd, SOL_PACKET, PACKET_QDISC_BYPASS, &one, sizeof(one));
-
+    /* Follow the canonical order (libpcap / kernel selftests):
+     * VERSION -> TX_RING -> mmap -> bind. Binding before creating the
+     * ring left some kernels silently dropping TX-ring frames. */
     /* Explicitly select the V2 ring interface before creating the ring;
      * do not rely on the kernel default frame-header layout. */
     {
@@ -393,6 +381,26 @@ rawsock_txring_open(struct Adapter *adapter, const char *ifname)
         close(fd);
         return 0;
     }
+
+    /* Bind last, after the ring exists (canonical order). */
+    memset(&sll, 0, sizeof(sll));
+    sll.sll_family = AF_PACKET;
+    sll.sll_protocol = htons(is_ethernet ? ETH_P_ALL : ETH_P_IP);
+    sll.sll_ifindex = (int)ifindex;
+    sll.sll_pkttype = PACKET_HOST;
+    if (is_ethernet)
+        sll.sll_hatype = htons(1); /* ARPHRD_ETHER */
+    if (bind(fd, (struct sockaddr*)&sll, sizeof(sll)) != 0) {
+        LOG(1, "[-] if(%s): AF_PACKET TX ring: bind() failed: %s, using libpcap TX\n",
+            ifname, strerror(errno));
+        munmap(ring, req.tp_block_size);
+        close(fd);
+        return 0;
+    }
+
+    /* Bypass the generic qdisc: frames go straight to the driver
+     * (important on virtio, where qdisc lock contention caps pps). */
+    setsockopt(fd, SOL_PACKET, PACKET_QDISC_BYPASS, &one, sizeof(one));
 
     adapter->tx_ring = ring;
     adapter->tx_ring_frames = ring;
@@ -447,6 +455,9 @@ rawsock_txring_send(struct Adapter *adapter,
 
     memcpy(frame + TPACKET2_HDRLEN, packet, length);
     hdr->tp_len = length;
+    /* Release barrier: packet bytes + length must be visible to the
+     * kernel before the SEND_REQUEST flag (shared mmap memory). */
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     hdr->tp_status = TP_STATUS_SEND_REQUEST;
 
     adapter->tx_frame_idx++;
