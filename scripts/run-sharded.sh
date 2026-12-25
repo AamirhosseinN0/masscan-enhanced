@@ -352,7 +352,7 @@ fi
     off1=0; off2=0; seen=0
     CHUNK="${PREFIX}.chunk.tmp"
     tx0="${TX_START:-}"; mean_rate=0; total="${TOTAL_WIRE:-0}"; resume_sent="${RESUME_SENT:-0}"; total=$(( total + resume_sent ))
-    dead1=0; dead2=0
+    dead1=0; dead2=0; prev_dsent=0
     while kill -0 "$PID1" 2>/dev/null || kill -0 "$PID2" 2>/dev/null; do
         if [ "$dead1" = 0 ] && shard_dead "$PID1"; then
             dead1=1; echo "[-] shard 1 exited early -- other shard continues; found results are kept and resume state is saved"
@@ -403,12 +403,19 @@ fi
             # Falls back to the NIC-based sent when no status is parseable.
             dsent="$sent"; mpct=""
             if [ -f "${PREFIX}.shards.log" ]; then
-                mpct="$(tail -c 65536 "${PREFIX}.shards.log" 2>/dev/null | tr '\r' '\n' | grep -oE '[0-9]+\.[0-9]+% done' | tail -n 2 | sed 's/% done//' | awk '{s+=$1; n++} END{if(n>0) printf "%d", int(s/n + 0.5)}')" || mpct=""
+                mpct="$(tail -c 65536 "${PREFIX}.shards.log" 2>/dev/null | tr '\r' '\n' | grep -oE '[0-9]+\.[0-9]+% done' | tail -n 2 | sed 's/% done//' | awk '{s+=$1; n++} END{if(n>0) printf "%.2f", s/n}')" || mpct=""
             fi
-            case "$mpct" in ''|*[!0-9]*) mpct="" ;; esac
+            case "$mpct" in ''|*[!0-9.]*) mpct="" ;; esac
             if [ -n "$mpct" ] && [ -n "${TOTAL_WIRE:-0}" ] && [ "${TOTAL_WIRE:-0}" != "0" ]; then
                 dsent="$(awk -v rs="$resume_sent" -v m="$mpct" -v w="${TOTAL_WIRE:-0}" 'BEGIN{ printf "%.0f", rs + w*m/100 }')"
             fi
+            # Never let the status-based value undercut the NIC counter
+            # (masscan prints 0.00% during startup/ARP resolve, which
+            # snapped the display back to 0 after the NIC count had
+            # already climbed), and never decrease between samples.
+            if [ "$dsent" -lt "$sent" ] 2>/dev/null; then dsent="$sent"; fi
+            if [ "$dsent" -lt "$prev_dsent" ] 2>/dev/null; then dsent="$prev_dsent"; fi
+            prev_dsent="$dsent"
             pct=0; bar="--------------------"; eta="--:--:--"; tot_s="?"; waitnote=""
             if [ -n "${total:-}" ] && [ "${total:-0}" != "0" ]; then
                 pct="$(awk -v s="$dsent" -v t="$total" 'BEGIN{ p=(t>0)? s*100/t : 0; if(p>100)p=100; printf "%d", p }')"
