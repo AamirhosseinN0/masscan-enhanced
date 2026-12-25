@@ -352,7 +352,7 @@ fi
     off1=0; off2=0; seen=0
     CHUNK="${PREFIX}.chunk.tmp"
     tx0="${TX_START:-}"; mean_rate=0; total="${TOTAL_WIRE:-0}"; resume_sent="${RESUME_SENT:-0}"; total=$(( total + resume_sent ))
-    dead1=0; dead2=0; prev_dsent=0
+    dead1=0; dead2=0; prev_dsent=0; hist=()
     while kill -0 "$PID1" 2>/dev/null || kill -0 "$PID2" 2>/dev/null; do
         if [ "$dead1" = 0 ] && shard_dead "$PID1"; then
             dead1=1; echo "[-] shard 1 exited early -- other shard continues; found results are kept and resume state is saved"
@@ -385,11 +385,16 @@ fi
         if [ -n "${cur:-}" ] && [ -n "${prev:-}" ] && [ "$dt" -ge 1 ]; then
             inst=$(( (cur - prev) / dt ))
             [ "$inst" -lt 0 ] && inst=0
-            if [ "$mean_rate" -gt 0 ]; then
-                mean_rate=$(( (mean_rate * 7 + inst * 3) / 10 ))
-            else
-                mean_rate="$inst"
-            fi
+            # Mean over a sliding window of the last 15 samples (30s)
+            # instead of a fast 7:3 EMA: on a fluctuating link the old
+            # mean whipsawed with every burst/dip and took the ETA with
+            # it. The window mean settles near the true average while
+            # still adapting fully within ~30s of a real rate change.
+            hist+=("$inst")
+            if [ "${#hist[@]}" -gt 15 ]; then hist=("${hist[@]:1}"); fi
+            mean_rate=0
+            for _h in "${hist[@]}"; do mean_rate=$(( mean_rate + _h )); done
+            mean_rate=$(( mean_rate / ${#hist[@]} ))
             sent="$resume_sent"
             [ -n "${tx0:-}" ] && sent=$(( resume_sent + cur - tx0 ))
             [ "$sent" -lt 0 ] && sent=0
