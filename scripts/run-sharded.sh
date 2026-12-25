@@ -11,6 +11,9 @@
 #   ./scripts/run-sharded.sh <total_rate> <output_prefix> <masscan args...>
 # Example:
 #   ./scripts/run-sharded.sh 400000 results 10.0.0.0/8 -p80,443
+# Target may also be a text file of CIDRs/ranges/IPs (one per line,
+# '#' comments and blank lines ok) -- auto-detected and passed as -iL:
+#   ./scripts/run-sharded.sh 400000 results targets.txt -p80,443
 #
 # Optional env: SRC1/SRC2 = routed source IPs per shard (usually you
 # only have one routed IP on a VPS - leave unset and port ranges demux),
@@ -23,6 +26,13 @@ if [ $# -lt 3 ]; then
     exit 1
 fi
 RATE=$1; PREFIX=$2; shift 2
+
+# If the target argument is an existing regular file, treat it as a
+# masscan -iL target list (one CIDR/range/IP per line).
+if [ "$#" -ge 1 ] && [ -f "$1" ]; then
+    echo "[+] target list file: $1 (via masscan -iL)"
+    set -- -iL "$1" "${@:2}"
+fi
 
 NPROC="$(nproc)"
 HALF=$(( NPROC / 2 ))
