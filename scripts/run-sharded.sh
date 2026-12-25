@@ -163,6 +163,7 @@ MONITOR_PID=$!
 RC1=0; wait "$PID1" || RC1=$?
 RC2=0; wait "$PID2" || RC2=$?
 kill "$MONITOR_PID" 2>/dev/null || true
+rm -f "${PREFIX}.chunk.tmp" 2>/dev/null || true
 
 # Shards cover disjoint targets; a sorted union is a valid result file.
 sort -u "${PREFIX}.shard1.lst" "${PREFIX}.shard2.lst" > "${PREFIX}.lst" 2>/dev/null || true
