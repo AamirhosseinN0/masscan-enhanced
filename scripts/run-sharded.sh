@@ -249,8 +249,8 @@ IFACE_DET="${IFACE_DET:-eth0}"
 tx_now() { ip -s link show dev "$IFACE_DET" 2>/dev/null | awk '/TX:/{getline; print $2; exit}'; }
 TX_START="$(tx_now)" || true
 
-echo "[+] shard 1/2: cpus=$C1 rate=$RATE1 ports=16384-32767 -> ${PREFIX}.shard1.lst"
-echo "[+] shard 2/2: cpus=$C2 rate=$RATE2 ports=32768-49151 -> ${PREFIX}.shard2.lst"
+echo "[+] shard 1/2: cpus=$C1 rate=$RATE1 src-ports=16384-32767 -> ${PREFIX}.shard1.lst"
+echo "[+] shard 2/2: cpus=$C2 rate=$RATE2 src-ports=32768-49151 -> ${PREFIX}.shard2.lst"
 if [ -n "${TOTAL_PROBES:-}" ] && [ "${TOTAL_PROBES:-0}" != "0" ]; then
     echo "[+] total probes: $(human "$TOTAL_PROBES") unique pairs ($TOTAL_IPS IPs x $TOTAL_PORTS ports) x $((EFF_RETRIES + 1)) attempts (retries=$EFF_RETRIES) = $(human "$TOTAL_WIRE") packets on wire -- progress/ETA in monitor below"
 fi
