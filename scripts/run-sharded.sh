@@ -393,18 +393,37 @@ fi
             sent="$resume_sent"
             [ -n "${tx0:-}" ] && sent=$(( resume_sent + cur - tx0 ))
             [ "$sent" -lt 0 ] && sent=0
-            pct=0; bar="--------------------"; eta="--:--:--"; tot_s="?"
+            # Authoritative percent from masscan's own status ("N% done" in
+            # shards.log; last line of each shard averaged). The NIC counter
+            # alone under-reads: qdisc/queue drops the driver never counts
+            # (masscan still counts the attempt) and script-counted pairs
+            # can exceed masscan's merged-range union -- either froze the
+            # bar near 88% after masscan had finished sending. masscan's
+            # own counter counts every attempt and reaches 100% at TX end.
+            # Falls back to the NIC-based sent when no status is parseable.
+            dsent="$sent"; mpct=""
+            if [ -f "${PREFIX}.shards.log" ]; then
+                mpct="$(tail -c 65536 "${PREFIX}.shards.log" 2>/dev/null | tr '\r' '\n' | grep -oE '[0-9]+\.[0-9]+% done' | tail -n 2 | sed 's/% done//' | awk '{s+=$1; n++} END{if(n>0) printf "%d", int(s/n + 0.5)}')" || mpct=""
+            fi
+            case "$mpct" in ''|*[!0-9]*) mpct="" ;; esac
+            if [ -n "$mpct" ] && [ -n "${TOTAL_WIRE:-0}" ] && [ "${TOTAL_WIRE:-0}" != "0" ]; then
+                dsent="$(awk -v rs="$resume_sent" -v m="$mpct" -v w="${TOTAL_WIRE:-0}" 'BEGIN{ printf "%.0f", rs + w*m/100 }')"
+            fi
+            pct=0; bar="--------------------"; eta="--:--:--"; tot_s="?"; waitnote=""
             if [ -n "${total:-}" ] && [ "${total:-0}" != "0" ]; then
-                pct="$(awk -v s="$sent" -v t="$total" 'BEGIN{ p=(t>0)? s*100/t : 0; if(p>100)p=100; printf "%d", p }')"
+                pct="$(awk -v s="$dsent" -v t="$total" 'BEGIN{ p=(t>0)? s*100/t : 0; if(p>100)p=100; printf "%d", p }')"
                 filled=$(( pct * 20 / 100 ))
                 bar="$(printf '%-20s' "$(printf '%*s' "$filled" '' | tr ' ' '#')" | tr ' ' '-')"
                 if [ "$mean_rate" -gt 0 ]; then
-                    eta="$(awk -v s="$sent" -v t="$total" -v r="$mean_rate" 'BEGIN{ rem=(t>s)?t-s:0; e=int(rem/r); printf "%02d:%02d:%02d", int(e/3600), int(e%3600/60), e%60 }')"
+                    eta="$(awk -v s="$dsent" -v t="$total" -v r="$mean_rate" 'BEGIN{ rem=(t>s)?t-s:0; e=int(rem/r); printf "%02d:%02d:%02d", int(e/3600), int(e%3600/60), e%60 }')"
                 fi
                 tot_s="$(human "$total")"
+                if [ "$pct" -ge 100 ]; then
+                    eta="--:--:--"; waitnote=" | sending done -- waiting for late replies"
+                fi
             fi
-            echo "[run-sharded] [$bar] ${pct}% | sent $(human "$sent")/$tot_s | $inst pps (mean $mean_rate, target $RATE) | found $seen | ETA $eta"
-            write_state "$sent" "$seen" || true
+            echo "[run-sharded] [$bar] ${pct}% | sent $(human "$dsent")/$tot_s | $inst pps (mean $mean_rate, target $RATE) | found $seen | ETA $eta$waitnote"
+            write_state "$dsent" "$seen" || true
         fi
         prev="$cur"; prevns="$ns"
     done
