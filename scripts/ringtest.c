@@ -17,6 +17,11 @@
  *   trig-mac     raw-all but flush sockaddr sll_addr = broadcast MAC
  *   trig-sllzero raw-all but flush sockaddr zeroed like masscan's
  *                submit (hatype=0, halen=0, addr zero) -- replica mode
+ *   trig-ap      ETH_P_ALL socket (like masscan) but trigger protocol
+ *                ETH_P_ARP -- isolates socket-vs-trigger protocol
+ *   arpproto-tcp ETH_P_ARP socket with an ethertype-0x0800 TCP frame
+ *                (tap-copy test: does an ARP socket gate TCP frames?)
+ *   dgram-tpmac  like dgram but hdr->tp_mac = TPACKET2_HDRLEN set
  * All modes also print /sys tx_packets delta (driver-level proof).
  *
  * Usage: ringtest <iface> <gateway-ip> <our-ip> <our-mac> <mode>
@@ -39,7 +44,8 @@
 #include <net/if_arp.h>
 
 enum { MODE_RAW_ALL, MODE_RAW_ARPPROTO, MODE_RAW_TPMAC, MODE_DGRAM,
-       MODE_TRIG_NULL, MODE_TRIG_MSG, MODE_TRIG_MAC, MODE_TRIG_SLLZERO };
+       MODE_TRIG_NULL, MODE_TRIG_MSG, MODE_TRIG_MAC, MODE_TRIG_SLLZERO,
+       MODE_TRIG_AP, MODE_ARPPROTO_TCP, MODE_DGRAM_TPMAC };
 
 static int parse_mac(const char *s, unsigned char mac[6])
 {
@@ -97,7 +103,7 @@ int main(int argc, char **argv)
     unsigned char buf[2048];
 
     if (argc != 6) {
-        fprintf(stderr, "usage: %s <iface> <gw-ip> <our-ip> <our-mac> <raw-all|raw-arpproto|raw-tpmac|dgram|trig-null|trig-msg|trig-mac|trig-sllzero>\n", argv[0]);
+        fprintf(stderr, "usage: %s <iface> <gw-ip> <our-ip> <our-mac> <raw-all|raw-arpproto|raw-tpmac|dgram|trig-null|trig-msg|trig-mac|trig-sllzero|trig-ap|arpproto-tcp|dgram-tpmac>\n", argv[0]);
         return 1;
     }
     ifname = argv[1]; gw_s = argv[2]; ourip_s = argv[3]; mac_s = argv[4]; mode_s = argv[5];
@@ -109,6 +115,9 @@ int main(int argc, char **argv)
     else if (strcmp(mode_s, "trig-msg") == 0) mode = MODE_TRIG_MSG;
     else if (strcmp(mode_s, "trig-mac") == 0) mode = MODE_TRIG_MAC;
     else if (strcmp(mode_s, "trig-sllzero") == 0) mode = MODE_TRIG_SLLZERO;
+    else if (strcmp(mode_s, "trig-ap") == 0) mode = MODE_TRIG_AP;
+    else if (strcmp(mode_s, "arpproto-tcp") == 0) mode = MODE_ARPPROTO_TCP;
+    else if (strcmp(mode_s, "dgram-tpmac") == 0) mode = MODE_DGRAM_TPMAC;
     else { fprintf(stderr, "bad mode\n"); return 1; }
     printf("ringtest: iface=%s gw=%s ourip=%s mac=%s mode=%s\n",
            ifname, gw_s, ourip_s, mac_s, mode_s);
@@ -140,8 +149,9 @@ int main(int argc, char **argv)
 
     /* --- TX ring socket --- */
     txfd = socket(AF_PACKET,
-                  (mode == MODE_DGRAM) ? SOCK_DGRAM : SOCK_RAW,
-                  htons((mode == MODE_RAW_ARPPROTO || mode == MODE_DGRAM)
+                  (mode == MODE_DGRAM || mode == MODE_DGRAM_TPMAC) ? SOCK_DGRAM : SOCK_RAW,
+                  htons((mode == MODE_RAW_ARPPROTO || mode == MODE_ARPPROTO_TCP ||
+                         mode == MODE_DGRAM || mode == MODE_DGRAM_TPMAC)
                         ? ETH_P_ARP : ETH_P_ALL));
     if (txfd < 0) { perror("tx socket"); return 1; }
     if (setsockopt(txfd, SOL_PACKET, PACKET_VERSION, &version, sizeof(version)) != 0) {
@@ -159,13 +169,14 @@ int main(int argc, char **argv)
 
     memset(&sll, 0, sizeof(sll));
     sll.sll_family = AF_PACKET;
-    sll.sll_protocol = htons((mode == MODE_RAW_ARPPROTO || mode == MODE_DGRAM)
+    sll.sll_protocol = htons((mode == MODE_RAW_ARPPROTO || mode == MODE_ARPPROTO_TCP ||
+                              mode == MODE_DGRAM || mode == MODE_DGRAM_TPMAC)
                              ? ETH_P_ARP : ETH_P_ALL);
     sll.sll_ifindex = (int)ifindex;
     sll.sll_hatype = htons(ARPHRD_ETHER);
     sll.sll_pkttype = PACKET_HOST;
     sll.sll_halen = 6;
-    if (mode == MODE_DGRAM)
+    if (mode == MODE_DGRAM || mode == MODE_DGRAM_TPMAC)
         memset(sll.sll_addr, 0xff, 6);      /* dest = broadcast */
     else
         memcpy(sll.sll_addr, ourmac, 6);
@@ -177,7 +188,7 @@ int main(int argc, char **argv)
 
     /* --- build frame --- */
     memset(pkt, 0, sizeof(pkt));
-    if (mode == MODE_DGRAM) {
+    if (mode == MODE_DGRAM || mode == MODE_DGRAM_TPMAC) {
         /* ARP payload only (28 bytes); kernel prepends eth header. */
         pkt[0] = 0x00; pkt[1] = 0x01;
         pkt[2] = 0x08; pkt[3] = 0x00;
@@ -200,12 +211,39 @@ int main(int argc, char **argv)
         memcpy(pkt + 38, &gw_addr.s_addr, 4);
         pkt_len = 60;
     }
+    if (mode == MODE_ARPPROTO_TCP) {
+        /* Overwrite payload with a minimal IPv4/TCP SYN (ethertype 0x0800)
+           to test whether an ETH_P_ARP socket gates non-ARP frames.
+           Judge by tap copy + tx delta (no reply expected). */
+        unsigned int ip_ck = 0;
+        int i2;
+        pkt[12] = 0x08; pkt[13] = 0x00;
+        memset(pkt + 14, 0, 40);
+        pkt[14] = 0x45; pkt[15] = 0; pkt[16] = 0; pkt[17] = 40;
+        pkt[18] = 0x12; pkt[19] = 0x34;      /* id */
+        pkt[22] = 64;                        /* ttl */
+        pkt[23] = 6;                         /* proto TCP */
+        memcpy(pkt + 26, &our_addr.s_addr, 4);
+        memcpy(pkt + 30, &gw_addr.s_addr, 4);
+        for (i2 = 14; i2 < 34; i2 += 2)
+            ip_ck += (pkt[i2] << 8) | pkt[i2 + 1];
+        while (ip_ck >> 16) ip_ck = (ip_ck & 0xffff) + (ip_ck >> 16);
+        ip_ck = ~ip_ck & 0xffff;
+        pkt[24] = (ip_ck >> 8) & 0xff; pkt[25] = ip_ck & 0xff;
+        pkt[34] = 0xC0; pkt[35] = 0x00;      /* sport 49152 */
+        pkt[36] = 0x00; pkt[37] = 0x50;      /* dport 80 */
+        pkt[38] = 0; pkt[39] = 0; pkt[40] = 0; pkt[41] = 1;  /* seq */
+        pkt[46] = 0x50;                      /* data offset 5 */
+        pkt[47] = 0x02;                      /* SYN */
+        pkt[48] = 0x20; pkt[49] = 0x00;      /* window 8192 */
+        pkt_len = 60;
+    }
 
     hdr = (struct tpacket2_hdr*)ring;
     printf("frame0 pre : tp_status=%u (available expected 0)\n", hdr->tp_status);
     memcpy((unsigned char*)ring + TPACKET2_HDRLEN, pkt, pkt_len);
     hdr->tp_len = pkt_len;
-    if (mode == MODE_RAW_TPMAC)
+    if (mode == MODE_RAW_TPMAC || mode == MODE_DGRAM_TPMAC)
         hdr->tp_mac = TPACKET2_HDRLEN;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     hdr->tp_status = TP_STATUS_SEND_REQUEST;
@@ -228,6 +266,11 @@ int main(int argc, char **argv)
         z.sll_protocol = htons(ETH_P_ALL);
         z.sll_ifindex = (int)ifindex;
         r = sendto(txfd, NULL, 0, 0, (struct sockaddr*)&z, sizeof(z));
+    } else if (mode == MODE_TRIG_AP) {
+        /* ETH_P_ALL socket (like masscan) but ARP trigger protocol */
+        struct sockaddr_ll a = sll;
+        a.sll_protocol = htons(ETH_P_ARP);
+        r = sendto(txfd, NULL, 0, 0, (struct sockaddr*)&a, sizeof(a));
     } else if (mode == MODE_TRIG_MAC) {
         struct sockaddr_ll b = sll;
         memset(b.sll_addr, 0xff, 6);
