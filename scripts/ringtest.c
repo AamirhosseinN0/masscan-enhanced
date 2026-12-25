@@ -12,6 +12,12 @@
  *   raw-tpmac    like raw-all but hdr->tp_mac = TPACKET2_HDRLEN set
  *   dgram        SOCK_DGRAM ring: frame = ARP payload only (28 bytes),
  *                kernel prepends eth header from sll_addr (broadcast)
+ *   trig-null    raw-all but flush via sendto(fd,NULL,0,0,NULL,0)
+ *   trig-msg     raw-all but flush via sendmsg(empty iov, no name)
+ *   trig-mac     raw-all but flush sockaddr sll_addr = broadcast MAC
+ *   trig-sllzero raw-all but flush sockaddr zeroed like masscan's
+ *                submit (hatype=0, halen=0, addr zero) -- replica mode
+ * All modes also print /sys tx_packets delta (driver-level proof).
  *
  * Usage: ringtest <iface> <gateway-ip> <our-ip> <our-mac> <mode>
  * Exit: 0 = reply seen, 2 = no reply, 1 = setup error.
@@ -32,7 +38,8 @@
 #include <linux/if_ether.h>
 #include <net/if_arp.h>
 
-enum { MODE_RAW_ALL, MODE_RAW_ARPPROTO, MODE_RAW_TPMAC, MODE_DGRAM };
+enum { MODE_RAW_ALL, MODE_RAW_ARPPROTO, MODE_RAW_TPMAC, MODE_DGRAM,
+       MODE_TRIG_NULL, MODE_TRIG_MSG, MODE_TRIG_MAC, MODE_TRIG_SLLZERO };
 
 static int parse_mac(const char *s, unsigned char mac[6])
 {
@@ -54,6 +61,20 @@ static void hexdump(const unsigned char *p, unsigned int n)
     printf("\n");
 }
 
+static long long read_tx_packets(const char *ifname)
+{
+    char path[128];
+    char buf[64];
+    FILE *f;
+    long long v = -1;
+    snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/tx_packets", ifname);
+    f = fopen(path, "r");
+    if (!f) return -1;
+    if (fgets(buf, sizeof(buf), f)) v = strtoll(buf, NULL, 10);
+    fclose(f);
+    return v;
+}
+
 int main(int argc, char **argv)
 {
     const char *ifname, *gw_s, *ourip_s, *mac_s, *mode_s;
@@ -71,11 +92,12 @@ int main(int argc, char **argv)
     ssize_t r;
     int reply_seen = 0, dumped = 0;
     long suppressed = 0, total = 0;
+    long long tx_before = -1, tx_after = -1;
     time_t deadline;
     unsigned char buf[2048];
 
     if (argc != 6) {
-        fprintf(stderr, "usage: %s <iface> <gw-ip> <our-ip> <our-mac> <raw-all|raw-arpproto|raw-tpmac|dgram>\n", argv[0]);
+        fprintf(stderr, "usage: %s <iface> <gw-ip> <our-ip> <our-mac> <raw-all|raw-arpproto|raw-tpmac|dgram|trig-null|trig-msg|trig-mac|trig-sllzero>\n", argv[0]);
         return 1;
     }
     ifname = argv[1]; gw_s = argv[2]; ourip_s = argv[3]; mac_s = argv[4]; mode_s = argv[5];
@@ -83,6 +105,10 @@ int main(int argc, char **argv)
     else if (strcmp(mode_s, "raw-arpproto") == 0) mode = MODE_RAW_ARPPROTO;
     else if (strcmp(mode_s, "raw-tpmac") == 0) mode = MODE_RAW_TPMAC;
     else if (strcmp(mode_s, "dgram") == 0) mode = MODE_DGRAM;
+    else if (strcmp(mode_s, "trig-null") == 0) mode = MODE_TRIG_NULL;
+    else if (strcmp(mode_s, "trig-msg") == 0) mode = MODE_TRIG_MSG;
+    else if (strcmp(mode_s, "trig-mac") == 0) mode = MODE_TRIG_MAC;
+    else if (strcmp(mode_s, "trig-sllzero") == 0) mode = MODE_TRIG_SLLZERO;
     else { fprintf(stderr, "bad mode\n"); return 1; }
     printf("ringtest: iface=%s gw=%s ourip=%s mac=%s mode=%s\n",
            ifname, gw_s, ourip_s, mac_s, mode_s);
@@ -184,8 +210,32 @@ int main(int argc, char **argv)
     __atomic_thread_fence(__ATOMIC_RELEASE);
     hdr->tp_status = TP_STATUS_SEND_REQUEST;
 
-    r = sendto(txfd, NULL, 0, 0, (struct sockaddr*)&sll, sizeof(sll));
-    printf("sendto ret=%zd errno=%d (%s)\n", r, errno, strerror(errno));
+    tx_before = read_tx_packets(ifname);
+    if (mode == MODE_TRIG_NULL) {
+        r = sendto(txfd, NULL, 0, 0, NULL, 0);
+    } else if (mode == MODE_TRIG_MSG) {
+        struct msghdr m;
+        struct iovec iv;
+        memset(&m, 0, sizeof(m));
+        memset(&iv, 0, sizeof(iv));
+        m.msg_iov = &iv; m.msg_iovlen = 0;
+        r = sendmsg(txfd, &m, 0);
+    } else if (mode == MODE_TRIG_SLLZERO) {
+        /* exact replica of masscan's submit sockaddr (zeroed fields) */
+        struct sockaddr_ll z;
+        memset(&z, 0, sizeof(z));
+        z.sll_family = AF_PACKET;
+        z.sll_protocol = htons(ETH_P_ALL);
+        z.sll_ifindex = (int)ifindex;
+        r = sendto(txfd, NULL, 0, 0, (struct sockaddr*)&z, sizeof(z));
+    } else if (mode == MODE_TRIG_MAC) {
+        struct sockaddr_ll b = sll;
+        memset(b.sll_addr, 0xff, 6);
+        r = sendto(txfd, NULL, 0, 0, (struct sockaddr*)&b, sizeof(b));
+    } else {
+        r = sendto(txfd, NULL, 0, 0, (struct sockaddr*)&sll, sizeof(sll));
+    }
+    printf("trigger ret=%zd errno=%d (%s)\n", r, errno, strerror(errno));
     usleep(200000);
     printf("frame0 post: tp_status=%u tp_len=%u\n", hdr->tp_status, hdr->tp_len);
 
@@ -241,6 +291,9 @@ int main(int argc, char **argv)
     }
     printf("sniff totals: seen=%ld suppressed(background)=%ld ours_tap_copy=%s\n",
            total, suppressed, dumped ? "yes" : "NO");
+    tx_after = read_tx_packets(ifname);
+    printf("tx_packets: before=%lld after=%lld delta=%lld\n", tx_before, tx_after,
+           (tx_before >= 0 && tx_after >= 0) ? (tx_after - tx_before) : -1LL);
     printf("RESULT mode=%s : %s\n", mode_s,
            reply_seen ? "PASS (reply received)" : "FAIL (no reply)");
     return reply_seen ? 0 : 2;
