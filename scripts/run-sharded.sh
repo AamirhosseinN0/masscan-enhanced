@@ -20,6 +20,9 @@
 #   ./scripts/run-sharded.sh
 # Results stream live into <output>.lst while scanning (2s appends
 # by the monitor) and are replaced by the final sorted merge at end.
+# Terminal shows only a progress bar (percent, sent/total probes,
+# measured + mean pps, found count, ETA from the mean rate); per-hit
+# shard chatter goes to <output>.shards.log instead of the terminal.
 #
 # Optional env: SRC1/SRC2 = routed source IPs per shard (usually you
 # only have one routed IP on a VPS - leave unset and port ranges demux),
@@ -96,38 +99,92 @@ SRCARGS1=(); SRCARGS2=()
 [ -n "${SRC1:-}" ] && SRCARGS1=(--source-ip "$SRC1")
 [ -n "${SRC2:-}" ] && SRCARGS2=(--source-ip "$SRC2")
 
+# --- total probe count (for progress bar / ETA; approximate) ------------
+human() {
+    awk -v n="${1:-0}" 'BEGIN{ if (n>=1e9) printf "%.2fG", n/1e9; else if (n>=1e6) printf "%.2fM", n/1e6; else if (n>=1e3) printf "%.2fK", n/1e3; else printf "%d", n }'
+}
+count_ports() {
+    awk -v s="$1" 'BEGIN{ n=split(s,a,","); tot=0;
+        for (i=1;i<=n;i++){ t=a[i]; sub(/^[A-Za-z]:/,"",t); if (t=="") continue;
+            if (t ~ /^-/) { sub(/^-/,"",t); tot+=t }
+            else if (t ~ /-$/) { sub(/-$/,"",t); tot+=65536-t }
+            else if (t ~ /-/) { split(t,x,"-"); tot+=x[2]-x[1]+1 }
+            else tot+=1 }
+        printf "%d", tot }'
+}
+IPS_AWK='{ sub(/#.*/,""); sub(/;.*/,""); for(i=1;i<=NF;i++){ t=$i; gsub(/[\[\]]/,"",t); if(t=="")continue; if(t~/\//){ split(t,a,"/"); bits=(index(a[1],":")?128:32); c=1; for(k=0;k<bits-a[2];k++)c*=2; s+=c } else if(t~/-/ && t~/\./){ split(t,x,"-"); split(x[1],p,"."); split(x[2],q,"."); s+=(q[1]*16777216+q[2]*65536+q[3]*256+q[4])-(p[1]*16777216+p[2]*65536+p[3]*256+p[4])+1 } else s+=1 } } END{ printf "%.0f", s+0 }'
+count_ips_text() { printf '%s' "$1" | awk "$IPS_AWK"; }
+count_ips_file() { awk "$IPS_AWK" "$1"; }
+TOTAL_PORTS=0; TOTAL_IPS=0
+_skipnext=0; _portnext=0; _wantfile=0
+for tok in "$@"; do
+    if [ "$_portnext" = 1 ]; then
+        TOTAL_PORTS=$(( TOTAL_PORTS + $(count_ports "$tok") )); _portnext=0; continue
+    fi
+    if [ "$_wantfile" = 1 ]; then
+        [ -f "$tok" ] && TOTAL_IPS=$(count_ips_file "$tok")
+        _wantfile=0; continue
+    fi
+    if [ "$_skipnext" = 1 ]; then _skipnext=0; continue; fi
+    case "$tok" in
+        -p) _portnext=1 ;;
+        -p*) TOTAL_PORTS=$(( TOTAL_PORTS + $(count_ports "${tok#-p}") )) ;;
+        --ports) _portnext=1 ;;
+        --ports=*) TOTAL_PORTS=$(( TOTAL_PORTS + $(count_ports "${tok#--ports=}") )) ;;
+        -iL) _wantfile=1 ;;
+        -iL*) _f="${tok#-iL}"; [ -n "$_f" ] && [ -f "$_f" ] && TOTAL_IPS=$(count_ips_file "$_f") ;;
+        --rate|--max-rate|--adapter-port|--adapter-ip|--source-ip|--router-ip|--router-mac|--interface|--wait|--retries|--shard|--seed|--output-format|--output-filename|--excludefile|--exclude|--top-ports|--banners|--nmap-payloads|--http-method|--http-body|--http-url|--spoof-ip|--spoof-mac|--source-mac|--echo-interval|--offset|--ttl|--mtu) _skipnext=1 ;;
+        -*=*) : ;;
+        -*) : ;;
+        *)
+            case "$tok" in
+                *[.:]*|*/*) TOTAL_IPS=$(awk -v s="$TOTAL_IPS" -v t="$tok" 'BEGIN{ gsub(/[\[\]]/,"",t); if(t~/\//){ split(t,a,"/"); bits=(index(a[1],":")?128:32); c=1; for(k=0;k<bits-a[2];k++)c*=2; s+=c } else if(t~/-/ && t~/\./){ split(t,x,"-"); split(x[1],p,"."); split(x[2],q,"."); s+=(q[1]*16777216+q[2]*65536+q[3]*256+q[4])-(p[1]*16777216+p[2]*65536+p[3]*256+p[4])+1 } else s+=1; printf "%.0f", s }') ;;
+            esac
+            ;;
+    esac
+done
+[ "$TOTAL_PORTS" -gt 0 ] || TOTAL_PORTS=65535
+TOTAL_PROBES="$(awk -v a="$TOTAL_IPS" -v b="$TOTAL_PORTS" 'BEGIN{ printf "%.0f", a*b }')"
+
+IFACE_DET="$(ip route show default 2>/dev/null | awk '{print $5; exit}')" || true
+IFACE_DET="${IFACE_DET:-eth0}"
+tx_now() { ip -s link show dev "$IFACE_DET" 2>/dev/null | awk '/TX:/{getline; print $2; exit}'; }
+TX_START="$(tx_now)" || true
+
 echo "[+] shard 1/2: cpus=$C1 rate=$RATE1 ports=16384-32767 -> ${PREFIX}.shard1.lst"
 echo "[+] shard 2/2: cpus=$C2 rate=$RATE2 ports=32768-49151 -> ${PREFIX}.shard2.lst"
-: > "${PREFIX}.lst" 2>/dev/null || true   # live-merged results start clean
+if [ -n "${TOTAL_PROBES:-}" ] && [ "${TOTAL_PROBES:-0}" != "0" ]; then
+    echo "[+] total probes: $(human "$TOTAL_PROBES") ($TOTAL_IPS IPs x $TOTAL_PORTS ports) -- progress/ETA in monitor below"
+fi
+: > "${PREFIX}.lst" 2>/dev/null || true        # live-merged results start clean
+: > "${PREFIX}.shards.log" 2>/dev/null || true # shard chatter goes here; terminal stays clean
 
 $TASKSET $C1 "$BIN" \
     --shard 1/2 --rate "$RATE1" --adapter-port 16384-32767 \
     --retries 2 --output-format list \
     --output-filename "${PREFIX}.shard1.lst" \
-    "${SRCARGS1[@]}" "$@" &
+    "${SRCARGS1[@]}" "$@" >> "${PREFIX}.shards.log" 2>&1 &
 PID1=$!
 
 $TASKSET $C2 "$BIN" \
     --shard 2/2 --rate "$RATE2" --adapter-port 32768-49151 \
     --retries 2 --output-format list \
     --output-filename "${PREFIX}.shard2.lst" \
-    "${SRCARGS2[@]}" "$@" &
+    "${SRCARGS2[@]}" "$@" >> "${PREFIX}.shards.log" 2>&1 &
 PID2=$!
 
-# --- combined-speed monitor + live result streaming ----------------------
-# Each masscan prints only its OWN rate on its status line. This monitor
-# samples the NIC TX packet counter every 2s, prints the true combined
-# wire rate of BOTH shards (target: $RATE pps total), and streams newly
-# written shard results into ${PREFIX}.lst as the scan runs (the file is
-# finally replaced by a sorted unique merge when both shards finish).
-IFACE_DET="$(ip route show default 2>/dev/null | awk '{print $5; exit}')" || true
-IFACE_DET="${IFACE_DET:-eth0}"
-tx_now() { ip -s link show dev "$IFACE_DET" 2>/dev/null | awk '/TX:/{getline; print $2; exit}'; }
+# --- combined-speed monitor + live streaming + progress/ETA -------------
+# Samples the NIC TX counter every 2s: prints progress bar (sent/total
+# probes from the counter delta since launch), instantaneous and
+# smoothed-mean pps, live found count, and ETA from the mean rate.
+# Also streams new shard results into ${PREFIX}.lst during the scan
+# (finally replaced by a sorted unique merge when both shards finish).
 (
     set +e   # monitor must never die on a failed sample or append
     prev="$(tx_now)"; prevns="$(date +%s%N)"
     off1=0; off2=0; seen=0
     CHUNK="${PREFIX}.chunk.tmp"
+    tx0="${TX_START:-}"; mean_rate=0; total="${TOTAL_PROBES:-0}"
     while kill -0 "$PID1" 2>/dev/null || kill -0 "$PID2" 2>/dev/null; do
         sleep 2
         # append any new shard output to the merged file (live results)
@@ -152,7 +209,27 @@ tx_now() { ip -s link show dev "$IFACE_DET" 2>/dev/null | awk '/TX:/{getline; pr
         cur="$(tx_now)"; ns="$(date +%s%N)"
         dt=$(( (ns - prevns) / 1000000000 ))
         if [ -n "${cur:-}" ] && [ -n "${prev:-}" ] && [ "$dt" -ge 1 ]; then
-            echo "[run-sharded] combined speed (both shards): $(( (cur - prev) / dt )) pps   (target total: $RATE pps)   results so far: $seen in ${PREFIX}.lst"
+            inst=$(( (cur - prev) / dt ))
+            [ "$inst" -lt 0 ] && inst=0
+            if [ "$mean_rate" -gt 0 ]; then
+                mean_rate=$(( (mean_rate * 7 + inst * 3) / 10 ))
+            else
+                mean_rate="$inst"
+            fi
+            sent=0
+            [ -n "${tx0:-}" ] && sent=$(( cur - tx0 ))
+            [ "$sent" -lt 0 ] && sent=0
+            pct=0; bar="--------------------"; eta="--:--:--"; tot_s="?"
+            if [ -n "${total:-}" ] && [ "${total:-0}" != "0" ]; then
+                pct="$(awk -v s="$sent" -v t="$total" 'BEGIN{ p=(t>0)? s*100/t : 0; if(p>100)p=100; printf "%d", p }')"
+                filled=$(( pct * 20 / 100 ))
+                bar="$(printf '%-20s' "$(printf '%*s' "$filled" '' | tr ' ' '#')" | tr ' ' '-')"
+                if [ "$mean_rate" -gt 0 ]; then
+                    eta="$(awk -v s="$sent" -v t="$total" -v r="$mean_rate" 'BEGIN{ rem=(t>s)?t-s:0; e=int(rem/r); printf "%02d:%02d:%02d", int(e/3600), int(e%3600/60), e%60 }')"
+                fi
+                tot_s="$(human "$total")"
+            fi
+            echo "[run-sharded] [$bar] ${pct}% | sent $(human "$sent")/$tot_s | $inst pps (mean $mean_rate, target $RATE) | found $seen | ETA $eta"
         fi
         prev="$cur"; prevns="$ns"
     done
@@ -164,6 +241,13 @@ RC1=0; wait "$PID1" || RC1=$?
 RC2=0; wait "$PID2" || RC2=$?
 kill "$MONITOR_PID" 2>/dev/null || true
 rm -f "${PREFIX}.chunk.tmp" 2>/dev/null || true
+
+# Print shard-log highlights (failures / ring self-heal) kept off the terminal.
+if [ -s "${PREFIX}.shards.log" ]; then
+    _hl="$(grep -E 'FAIL|ERROR|disabled|timed out' "${PREFIX}.shards.log" 2>/dev/null | head -5)" || true
+    [ -n "$_hl" ] && printf '%s\n' "$_hl"
+fi
+echo "[+] shard log (full): ${PREFIX}.shards.log"
 
 # Shards cover disjoint targets; a sorted union is a valid result file.
 sort -u "${PREFIX}.shard1.lst" "${PREFIX}.shard2.lst" > "${PREFIX}.lst" 2>/dev/null || true
