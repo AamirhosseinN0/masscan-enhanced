@@ -254,6 +254,16 @@ echo "[+] shard 2/2: cpus=$C2 rate=$RATE2 ports=32768-49151 -> ${PREFIX}.shard2.
 if [ -n "${TOTAL_PROBES:-}" ] && [ "${TOTAL_PROBES:-0}" != "0" ]; then
     echo "[+] total probes: $(human "$TOTAL_PROBES") unique pairs ($TOTAL_IPS IPs x $TOTAL_PORTS ports) x $((EFF_RETRIES + 1)) attempts (retries=$EFF_RETRIES) = $(human "$TOTAL_WIRE") packets on wire -- progress/ETA in monitor below"
 fi
+# If a previous run on this machine already found the AF_PACKET TX ring
+# broken (kernel silently drops ring frames; masscan logs "TX ring
+# disabled" via its ARP self-heal or submit fallback), skip the ring
+# from the start: avoids the ~11s ARP timeout + self-heal detour on
+# every (re)start, which looks like a hang/death on long resumed scans.
+# Checked BEFORE the shards.log truncation below wipes the evidence.
+if [ -z "${MASSCAN_NO_TXRING:-}" ] && grep -lq "TX ring disabled" -- *.shards.log 2>/dev/null; then
+    export MASSCAN_NO_TXRING=1
+    echo "[+] prior run shows the TX ring is broken on this kernel -- using libpcap TX directly (MASSCAN_NO_TXRING=1; no ARP timeout wait)"
+fi
 : > "${PREFIX}.lst" 2>/dev/null || true        # live-merged results start clean
 : > "${PREFIX}.shards.log" 2>/dev/null || true # shard chatter goes here; terminal stays clean
 
@@ -342,7 +352,14 @@ fi
     off1=0; off2=0; seen=0
     CHUNK="${PREFIX}.chunk.tmp"
     tx0="${TX_START:-}"; mean_rate=0; total="${TOTAL_WIRE:-0}"; resume_sent="${RESUME_SENT:-0}"; total=$(( total + resume_sent ))
+    dead1=0; dead2=0
     while kill -0 "$PID1" 2>/dev/null || kill -0 "$PID2" 2>/dev/null; do
+        if [ "$dead1" = 0 ] && shard_dead "$PID1"; then
+            dead1=1; echo "[-] shard 1 exited early -- other shard continues; found results are kept and resume state is saved"
+        fi
+        if [ "$dead2" = 0 ] && shard_dead "$PID2"; then
+            dead2=1; echo "[-] shard 2 exited early -- other shard continues; found results are kept and resume state is saved"
+        fi
         sleep 2
         # append any new shard output to the merged file (live results)
         if [ -f "${PREFIX}.shard1.lst" ]; then
