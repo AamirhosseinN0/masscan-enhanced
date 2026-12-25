@@ -20,6 +20,9 @@
 #   ./scripts/run-sharded.sh
 # Results stream live into <output>.lst while scanning (2s appends
 # by the monitor) and are replaced by the final sorted merge at end.
+# Interrupted scan (Ctrl+C/kill/crash)? State in .run-sharded.state;
+# next run offers to continue it (results kept) or start a new scan.
+# State is cleared only when a scan finishes normally.
 # Terminal shows only a progress bar (percent, sent/total probes,
 # measured + mean pps, found count, ETA from the mean rate); per-hit
 # shard chatter goes to <output>.shards.log instead of the terminal.
@@ -37,10 +40,43 @@ if [ -z "${MASSCAN_BIN:-}" ] && [ ! -x "$BIN" ] && [ -x "$REPO_DIR/bin/masscan" 
     BIN="$REPO_DIR/bin/masscan"
 fi
 
+# --- resume an interrupted previous scan ---------------------------------
+# .run-sharded.state (cwd) is written at scan start and updated by the
+# monitor with sent/found progress; it is removed only on normal
+# completion. If it is still here at startup, the last scan did not
+# finish normally: offer to continue it (saved settings, previous
+# results kept and merged in) or to start a new scan. EOF = new scan.
+STATE_FILE=".run-sharded.state"
+RESUME=0; RESUME_SENT=0; SEED_FILE=""
+if [ -f "$STATE_FILE" ]; then
+    PREFIX=""; RATE=""; SENT=0; SEEN=0; TOTAL=0; STARTED=0; SCANARGS=()
+    . "$STATE_FILE" 2>/dev/null || true
+    _saved_prefix="${PREFIX:-}"; _saved_rate="${RATE:-}"; _saved_sent="${SENT:-0}"
+    _saved_seen="${SEEN:-0}"; _saved_total="${TOTAL:-0}"; _saved_started="${STARTED:-0}"
+    if [ -n "$_saved_prefix" ] && [ "${#SCANARGS[@]}" -ge 1 ]; then
+        _pct="$(awk -v s="$_saved_sent" -v t="$_saved_total" 'BEGIN{ printf "%d", (t>0)? s*100/t : 0 }')" || _pct=0
+        printf '[-] Previous scan did not finish normally: output=%s.lst found=%s (~%s%% done, started %s). Continue it? [y/N] ' "$_saved_prefix" "$_saved_seen" "$_pct" "$(date -d "@$_saved_started" '+%F %T' 2>/dev/null || echo unknown)"
+        _ans=""
+        IFS= read -r _ans || _ans=""
+        case "$_ans" in
+            y|Y|yes|YES)
+                RESUME=1; RESUME_SENT="$_saved_sent"
+                set -- "$_saved_rate" "$_saved_prefix" "${SCANARGS[@]}"
+                ;;
+            *)
+                echo "[+] starting a new scan (previous state replaced when the new scan starts)"
+                ;;
+        esac
+    fi
+    PREFIX=""; RATE=""
+fi
+
 # No arguments -> interactive mode: ask for target, ports, output
 # name and total rate, then fall through into the normal flow below
 # (answers read from stdin; defaults shown in [brackets]).
-if [ "$#" -eq 0 ]; then
+if [ "$RESUME" = 1 ]; then
+    echo "[+] resuming interrupted scan: ${_saved_prefix}.lst (keeping previous results, progress continues)"
+elif [ "$#" -eq 0 ]; then
     TARGET_IN=""
     while [ -z "$TARGET_IN" ]; do
         printf 'Target (CIDR / IP / range / list file): '
@@ -104,6 +140,16 @@ elif [ "$#" -ge 1 ]; then
             break
         fi
     done
+fi
+
+# On resume, keep the interrupted run's results: copy the merged output
+# aside as a seed file; it is merged back in at the end (deduplicated).
+if [ "$RESUME" = 1 ] && [ -f "${PREFIX}.lst" ]; then
+    SEED_FILE="${PREFIX}.seed.lst"
+    cp "${PREFIX}.lst" "$SEED_FILE" 2>/dev/null || SEED_FILE=""
+    if [ -n "$SEED_FILE" ]; then
+        echo "[+] keeping $(wc -l < "$SEED_FILE" 2>/dev/null || echo 0) existing results from the interrupted run (merged at end)"
+    fi
 fi
 
 NPROC="$(nproc)"
@@ -194,6 +240,45 @@ shard_dead() { # bash reaps dead background jobs, so a gone /proc entry also mea
     [ -z "$st" ] || [ "$st" = "Z" ]
 }
 
+# --- resume state helpers -------------------------------------------------
+SCANARGS_STR=""
+for _a in "$@"; do SCANARGS_STR+=" $(printf '%q' "$_a")"; done
+write_state() { # $1=sent-so-far $2=found-so-far; atomic via tmp+mv
+    {
+        printf 'PREFIX=%q\n' "$PREFIX"
+        printf 'RATE=%q\n' "$RATE"
+        printf 'STARTED=%q\n' "${STATE_STARTED:-0}"
+        printf 'SENT=%q\n' "${1:-0}"
+        printf 'SEEN=%q\n' "${2:-0}"
+        printf 'TOTAL=%q\n' "${TOTAL_PROBES:-0}"
+        printf 'SCANARGS=(%s)\n' "$SCANARGS_STR"
+    } > "$STATE_FILE.tmp" 2>/dev/null && mv "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null
+}
+do_merge() { # sorted-union merge of shard outputs (+ seed on resume)
+    _mi=("${PREFIX}.shard1.lst" "${PREFIX}.shard2.lst")
+    if [ -n "${SEED_FILE:-}" ] && [ -f "$SEED_FILE" ]; then
+        _mi=("$SEED_FILE" "${_mi[@]}")
+    fi
+    sort -u "${_mi[@]}" > "${PREFIX}.lst" 2>/dev/null || true
+}
+handle_interrupt() { # Ctrl+C / SIGTERM: stop shards, save partials, keep state
+    set +e
+    trap - INT TERM
+    echo ""
+    echo "[-] interrupted -- stopping shards and saving partial results..."
+    kill "${PID1:-}" "${PID2:-}" 2>/dev/null || true
+    [ -n "${PID1:-}" ] && wait "$PID1" 2>/dev/null
+    [ -n "${PID2:-}" ] && wait "$PID2" 2>/dev/null
+    [ -n "${MONITOR_PID:-}" ] && kill "$MONITOR_PID" 2>/dev/null
+    rm -f "${PREFIX}.chunk.tmp" 2>/dev/null || true
+    do_merge
+    echo "[+] partial results saved: $(wc -l < "${PREFIX}.lst" 2>/dev/null || echo 0) unique results in ${PREFIX}.lst"
+    echo "[+] unfinished scan state saved -- run this script again and choose to continue, or start a new scan"
+    exit 130
+}
+STATE_STARTED="$(date +%s)"
+write_state "$RESUME_SENT" 0 || true
+
 $TASKSET $C1 "$BIN" \
     --shard 1/2 --rate "$RATE1" --adapter-port 16384-32767 \
     --retries 2 --output-format list \
@@ -225,7 +310,7 @@ fi
     prev="$(tx_now)"; prevns="$(date +%s%N)"
     off1=0; off2=0; seen=0
     CHUNK="${PREFIX}.chunk.tmp"
-    tx0="${TX_START:-}"; mean_rate=0; total="${TOTAL_PROBES:-0}"
+    tx0="${TX_START:-}"; mean_rate=0; total="${TOTAL_PROBES:-0}"; resume_sent="${RESUME_SENT:-0}"
     while kill -0 "$PID1" 2>/dev/null || kill -0 "$PID2" 2>/dev/null; do
         sleep 2
         # append any new shard output to the merged file (live results)
@@ -257,8 +342,8 @@ fi
             else
                 mean_rate="$inst"
             fi
-            sent=0
-            [ -n "${tx0:-}" ] && sent=$(( cur - tx0 ))
+            sent="$resume_sent"
+            [ -n "${tx0:-}" ] && sent=$(( resume_sent + cur - tx0 ))
             [ "$sent" -lt 0 ] && sent=0
             pct=0; bar="--------------------"; eta="--:--:--"; tot_s="?"
             if [ -n "${total:-}" ] && [ "${total:-0}" != "0" ]; then
@@ -271,12 +356,14 @@ fi
                 tot_s="$(human "$total")"
             fi
             echo "[run-sharded] [$bar] ${pct}% | sent $(human "$sent")/$tot_s | $inst pps (mean $mean_rate, target $RATE) | found $seen | ETA $eta"
+            write_state "$sent" "$seen" || true
         fi
         prev="$cur"; prevns="$ns"
     done
     rm -f "$CHUNK" 2>/dev/null || true
 ) &
 MONITOR_PID=$!
+trap handle_interrupt INT TERM
 
 RC1=0; wait "$PID1" || RC1=$?
 RC2=0; wait "$PID2" || RC2=$?
@@ -295,5 +382,12 @@ fi
 echo "[+] shard log (full): ${PREFIX}.shards.log"
 
 # Shards cover disjoint targets; a sorted union is a valid result file.
-sort -u "${PREFIX}.shard1.lst" "${PREFIX}.shard2.lst" > "${PREFIX}.lst" 2>/dev/null || true
+# (On resume, previous partial results are merged in from the seed file.)
+do_merge
+if [ "$RC1" = "0" ] && [ "$RC2" = "0" ]; then
+    rm -f "$STATE_FILE" "$STATE_FILE.tmp" "${SEED_FILE:-/nonexistent}" 2>/dev/null || true
+    echo "[+] scan finished normally -- resume state cleared"
+else
+    echo "[+] scan did not finish normally -- resume state kept (run again and choose to continue)"
+fi
 echo "[+] done (rc1=$RC1 rc2=$RC2): $(wc -l < "${PREFIX}.lst" 2>/dev/null || echo 0) unique results in ${PREFIX}.lst"
