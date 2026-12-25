@@ -16,15 +16,15 @@
 #   ./scripts/run-sharded.sh 400000 results targets.txt -p80,443
 #
 # With NO arguments it asks interactively (target, ports, output
-# name, total rate; answers are read from stdin and can be piped):
+# name, total rate, retries; answers are read from stdin and can be piped):
 #   ./scripts/run-sharded.sh
 # Results stream live into <output>.lst while scanning (2s appends
 # by the monitor) and are replaced by the final sorted merge at end.
 # Interrupted scan (Ctrl+C/kill/crash)? State in .run-sharded.state;
 # next run offers to continue it (results kept) or start a new scan.
 # State is cleared only when a scan finishes normally.
-# Terminal shows only a progress bar (percent, sent/total probes,
-# measured + mean pps, found count, ETA from the mean rate); per-hit
+# Terminal shows only a progress bar (percent, sent/total wire packets
+# including retry repeats, measured + mean pps, found count, ETA); per-hit
 # shard chatter goes to <output>.shards.log instead of the terminal.
 #
 # Optional env: SRC1/SRC2 = routed source IPs per shard (usually you
@@ -49,12 +49,12 @@ fi
 STATE_FILE=".run-sharded.state"
 RESUME=0; RESUME_SENT=0; SEED_FILE=""
 if [ -f "$STATE_FILE" ]; then
-    PREFIX=""; RATE=""; SENT=0; SEEN=0; TOTAL=0; STARTED=0; SCANARGS=()
+    PREFIX=""; RATE=""; SENT=0; SEEN=0; TOTAL=0; STARTED=0; RETRIES=""; SCANARGS=()
     . "$STATE_FILE" 2>/dev/null || true
     _saved_prefix="${PREFIX:-}"; _saved_rate="${RATE:-}"; _saved_sent="${SENT:-0}"
-    _saved_seen="${SEEN:-0}"; _saved_total="${TOTAL:-0}"; _saved_started="${STARTED:-0}"
+    _saved_seen="${SEEN:-0}"; _saved_total="${TOTAL:-0}"; _saved_started="${STARTED:-0}"; _saved_retries="${RETRIES:-}"
     if [ -n "$_saved_prefix" ] && [ "${#SCANARGS[@]}" -ge 1 ]; then
-        _pct="$(awk -v s="$_saved_sent" -v t="$_saved_total" 'BEGIN{ printf "%d", (t>0)? s*100/t : 0 }')" || _pct=0
+        _pct="$(awk -v s="$_saved_sent" -v t="$_saved_total" 'BEGIN{ p=(t>0)? s*100/t : 0; if(p>100)p=100; printf "%d", p }')" || _pct=0
         printf '[-] Previous scan did not finish normally: output=%s.lst found=%s (~%s%% done, started %s). Continue it? [y/N] ' "$_saved_prefix" "$_saved_seen" "$_pct" "$(date -d "@$_saved_started" '+%F %T' 2>/dev/null || echo unknown)"
         _ans=""
         IFS= read -r _ans || _ans=""
@@ -116,8 +116,14 @@ elif [ "$#" -eq 0 ]; then
     RATE_IN="$(printf '%s' "$RATE_IN" | tr -cd '0-9')"
     [ -z "$RATE_IN" ] && RATE_IN="$RATE_DEF"
 
-    echo "[+] interactive scan: target=$TARGET_IN ports=$PORTS_IN output=${PREFIX_IN}.lst total_rate=$RATE_IN retries=2"
-    set -- "$RATE_IN" "$PREFIX_IN" "$TARGET_IN" "-p$PORTS_IN"
+    printf 'Retries per target [2]: '
+    IFS= read -r RETRIES_IN || RETRIES_IN=""
+    RETRIES_IN="$(printf '%s' "$RETRIES_IN" | tr -cd '0-9')"
+    [ -z "$RETRIES_IN" ] && RETRIES_IN="2"
+    [ "$RETRIES_IN" -gt 999 ] && RETRIES_IN="999"
+
+    echo "[+] interactive scan: target=$TARGET_IN ports=$PORTS_IN output=${PREFIX_IN}.lst total_rate=$RATE_IN retries=$RETRIES_IN"
+    set -- "$RATE_IN" "$PREFIX_IN" "$TARGET_IN" "-p$PORTS_IN" "--retries" "$RETRIES_IN"
 elif [ "$#" -lt 3 ]; then
     echo "usage: $0 <total_rate> <output_prefix> <masscan args...>" >&2
     echo "   or run with no arguments for interactive prompts" >&2
@@ -214,6 +220,30 @@ done
 [ "$TOTAL_PORTS" -gt 0 ] || TOTAL_PORTS=65535
 TOTAL_PROBES="$(awk -v a="$TOTAL_IPS" -v b="$TOTAL_PORTS" 'BEGIN{ printf "%.0f", a*b }')"
 
+# Effective retries: built-in default 2 (see launches below), overridden
+# by the LAST --retries/--retry/--max-retries in the scan args (masscan
+# also takes the last value). Wire packets = pairs x (1 + retries):
+# masscan sends every pair 1+retries times (src/main.c range logic).
+EFF_RETRIES=2
+if [ "$RESUME" = 1 ] && [ -n "${_saved_retries:-}" ]; then EFF_RETRIES="$_saved_retries"; fi
+_rnext=0
+for tok in "$@"; do
+    if [ "$_rnext" = 1 ]; then
+        case "$tok" in
+            ''|*[!0-9]*) : ;;
+            *) EFF_RETRIES="$tok" ;;
+        esac
+        _rnext=0; continue
+    fi
+    case "$tok" in
+        --retries|--retry|--max-retries|--max-retry) _rnext=1 ;;
+        --retries=*|--retry=*|--max-retries=*|--max-retry=*) EFF_RETRIES="${tok#*=}" ;;
+    esac
+done
+case "$EFF_RETRIES" in ''|*[!0-9]*) EFF_RETRIES=2 ;; esac
+[ "$EFF_RETRIES" -gt 999 ] && EFF_RETRIES=999
+TOTAL_WIRE="$(awk -v a="$TOTAL_PROBES" -v r="$EFF_RETRIES" 'BEGIN{ printf "%.0f", a*(1+r) }')"
+
 IFACE_DET="$(ip route show default 2>/dev/null | awk '{print $5; exit}')" || true
 IFACE_DET="${IFACE_DET:-eth0}"
 tx_now() { ip -s link show dev "$IFACE_DET" 2>/dev/null | awk '/TX:/{getline; print $2; exit}'; }
@@ -222,7 +252,7 @@ TX_START="$(tx_now)" || true
 echo "[+] shard 1/2: cpus=$C1 rate=$RATE1 ports=16384-32767 -> ${PREFIX}.shard1.lst"
 echo "[+] shard 2/2: cpus=$C2 rate=$RATE2 ports=32768-49151 -> ${PREFIX}.shard2.lst"
 if [ -n "${TOTAL_PROBES:-}" ] && [ "${TOTAL_PROBES:-0}" != "0" ]; then
-    echo "[+] total probes: $(human "$TOTAL_PROBES") ($TOTAL_IPS IPs x $TOTAL_PORTS ports) -- progress/ETA in monitor below"
+    echo "[+] total probes: $(human "$TOTAL_PROBES") unique pairs ($TOTAL_IPS IPs x $TOTAL_PORTS ports) x $((EFF_RETRIES + 1)) attempts (retries=$EFF_RETRIES) = $(human "$TOTAL_WIRE") packets on wire -- progress/ETA in monitor below"
 fi
 : > "${PREFIX}.lst" 2>/dev/null || true        # live-merged results start clean
 : > "${PREFIX}.shards.log" 2>/dev/null || true # shard chatter goes here; terminal stays clean
@@ -250,7 +280,8 @@ write_state() { # $1=sent-so-far $2=found-so-far; atomic via tmp+mv
         printf 'STARTED=%q\n' "${STATE_STARTED:-0}"
         printf 'SENT=%q\n' "${1:-0}"
         printf 'SEEN=%q\n' "${2:-0}"
-        printf 'TOTAL=%q\n' "${TOTAL_PROBES:-0}"
+        printf 'TOTAL=%q\n' "${TOTAL_WIRE:-0}"
+        printf 'RETRIES=%q\n' "${EFF_RETRIES:-2}"
         printf 'SCANARGS=(%s)\n' "$SCANARGS_STR"
     } > "$STATE_FILE.tmp" 2>/dev/null && mv "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null
 }
@@ -281,14 +312,14 @@ write_state "$RESUME_SENT" 0 || true
 
 $TASKSET $C1 "$BIN" \
     --shard 1/2 --rate "$RATE1" --adapter-port 16384-32767 \
-    --retries 2 --output-format list \
+    --retries "$EFF_RETRIES" --output-format list \
     --output-filename "${PREFIX}.shard1.lst" \
     "${SRCARGS1[@]}" "$@" >> "${PREFIX}.shards.log" 2>&1 &
 PID1=$!
 
 $TASKSET $C2 "$BIN" \
     --shard 2/2 --rate "$RATE2" --adapter-port 32768-49151 \
-    --retries 2 --output-format list \
+    --retries "$EFF_RETRIES" --output-format list \
     --output-filename "${PREFIX}.shard2.lst" \
     "${SRCARGS2[@]}" "$@" >> "${PREFIX}.shards.log" 2>&1 &
 PID2=$!
@@ -310,7 +341,7 @@ fi
     prev="$(tx_now)"; prevns="$(date +%s%N)"
     off1=0; off2=0; seen=0
     CHUNK="${PREFIX}.chunk.tmp"
-    tx0="${TX_START:-}"; mean_rate=0; total="${TOTAL_PROBES:-0}"; resume_sent="${RESUME_SENT:-0}"
+    tx0="${TX_START:-}"; mean_rate=0; total="${TOTAL_WIRE:-0}"; resume_sent="${RESUME_SENT:-0}"; total=$(( total + resume_sent ))
     while kill -0 "$PID1" 2>/dev/null || kill -0 "$PID2" 2>/dev/null; do
         sleep 2
         # append any new shard output to the merged file (live results)
