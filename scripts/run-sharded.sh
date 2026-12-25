@@ -65,8 +65,14 @@ if [ "$#" -eq 0 ]; then
     PREFIX_IN="${PREFIX_IN%.lst}"
 
     RATE_DEF=100000
+    _brf=""
     if [ -f ./best-rate.txt ]; then
-        _v="$(head -n 1 ./best-rate.txt | tr -cd '0-9')"
+        _brf="./best-rate.txt"
+    elif [ -n "$REPO_DIR" ] && [ -f "$REPO_DIR/best-rate.txt" ]; then
+        _brf="$REPO_DIR/best-rate.txt"
+    fi
+    if [ -n "$_brf" ]; then
+        _v="$(head -n 1 "$_brf" | tr -cd '0-9')"
         [ -n "$_v" ] && RATE_DEF="$_v"
     fi
     printf 'Total rate pps [%s]: ' "$RATE_DEF"
