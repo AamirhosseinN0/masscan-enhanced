@@ -30,6 +30,12 @@
 set -euo pipefail
 
 BIN="${MASSCAN_BIN:-./bin/masscan}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+# Fall back to the repo-root binary when run from another folder.
+if [ -z "${MASSCAN_BIN:-}" ] && [ ! -x "$BIN" ] && [ -x "$REPO_DIR/bin/masscan" ]; then
+    BIN="$REPO_DIR/bin/masscan"
+fi
 
 # No arguments -> interactive mode: ask for target, ports, output
 # name and total rate, then fall through into the normal flow below
@@ -78,10 +84,20 @@ fi
 RATE=$1; PREFIX=$2; shift 2
 
 # If the target argument is an existing regular file, treat it as a
-# masscan -iL target list (one CIDR/range/IP per line).
+# masscan -iL target list (one CIDR/range/IP per line). A bare filename
+# is searched in the cwd first, then next to this script, then in the
+# repo root -- so targets.txt can live beside run-sharded.sh itself.
 if [ "$#" -ge 1 ] && [ -f "$1" ]; then
     echo "[+] target list file: $1 (via masscan -iL)"
     set -- -iL "$1" "${@:2}"
+elif [ "$#" -ge 1 ]; then
+    for _cand in "$SCRIPT_DIR/$1" "$REPO_DIR/$1"; do
+        if [ -f "$_cand" ]; then
+            echo "[+] target list file: $1 found at $_cand (via masscan -iL)"
+            set -- -iL "$_cand" "${@:2}"
+            break
+        fi
+    done
 fi
 
 NPROC="$(nproc)"
@@ -159,7 +175,7 @@ fi
 : > "${PREFIX}.lst" 2>/dev/null || true        # live-merged results start clean
 : > "${PREFIX}.shards.log" 2>/dev/null || true # shard chatter goes here; terminal stays clean
 
-if [ ! -x "$BIN" ]; then
+if [ ! -x "$BIN" ] && ! command -v "$BIN" >/dev/null 2>&1; then
     echo "[-] masscan binary not found or not executable: $BIN" >&2
     echo "    Run this script from the masscan-enhanced folder (where ./bin/masscan exists)." >&2
     exit 1
