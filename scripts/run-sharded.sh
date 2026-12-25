@@ -119,20 +119,20 @@ TOTAL_PORTS=0; TOTAL_IPS=0
 _skipnext=0; _portnext=0; _wantfile=0
 for tok in "$@"; do
     if [ "$_portnext" = 1 ]; then
-        TOTAL_PORTS=$(( TOTAL_PORTS + $(count_ports "$tok") )); _portnext=0; continue
+        TOTAL_PORTS=$(( TOTAL_PORTS + $(count_ports "$tok") )) || true; _portnext=0; continue
     fi
     if [ "$_wantfile" = 1 ]; then
-        [ -f "$tok" ] && TOTAL_IPS=$(count_ips_file "$tok")
+        if [ -f "$tok" ]; then TOTAL_IPS=$(count_ips_file "$tok"); else echo "[-] warning: target list file not found: $tok" >&2; fi
         _wantfile=0; continue
     fi
     if [ "$_skipnext" = 1 ]; then _skipnext=0; continue; fi
     case "$tok" in
         -p) _portnext=1 ;;
-        -p*) TOTAL_PORTS=$(( TOTAL_PORTS + $(count_ports "${tok#-p}") )) ;;
+        -p*) TOTAL_PORTS=$(( TOTAL_PORTS + $(count_ports "${tok#-p}") )) || true ;;
         --ports) _portnext=1 ;;
         --ports=*) TOTAL_PORTS=$(( TOTAL_PORTS + $(count_ports "${tok#--ports=}") )) ;;
         -iL) _wantfile=1 ;;
-        -iL*) _f="${tok#-iL}"; [ -n "$_f" ] && [ -f "$_f" ] && TOTAL_IPS=$(count_ips_file "$_f") ;;
+        -iL*) _f="${tok#-iL}"; if [ -n "$_f" ] && [ ! -f "$_f" ]; then echo "[-] warning: target list file not found: $_f" >&2; elif [ -n "$_f" ]; then TOTAL_IPS=$(count_ips_file "$_f"); fi ;;
         --rate|--max-rate|--adapter-port|--adapter-ip|--source-ip|--router-ip|--router-mac|--interface|--wait|--retries|--shard|--seed|--output-format|--output-filename|--excludefile|--exclude|--top-ports|--banners|--nmap-payloads|--http-method|--http-body|--http-url|--spoof-ip|--spoof-mac|--source-mac|--echo-interval|--offset|--ttl|--mtu) _skipnext=1 ;;
         -*=*) : ;;
         -*) : ;;
@@ -159,6 +159,19 @@ fi
 : > "${PREFIX}.lst" 2>/dev/null || true        # live-merged results start clean
 : > "${PREFIX}.shards.log" 2>/dev/null || true # shard chatter goes here; terminal stays clean
 
+if [ ! -x "$BIN" ]; then
+    echo "[-] masscan binary not found or not executable: $BIN" >&2
+    echo "    Run this script from the masscan-enhanced folder (where ./bin/masscan exists)." >&2
+    exit 1
+fi
+shard_dead() { # bash reaps dead background jobs, so a gone /proc entry also means dead
+    local st
+    kill -0 "$1" 2>/dev/null || return 0
+    [ -d "/proc/$1" ] || return 0
+    st="$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)"
+    [ -z "$st" ] || [ "$st" = "Z" ]
+}
+
 $TASKSET $C1 "$BIN" \
     --shard 1/2 --rate "$RATE1" --adapter-port 16384-32767 \
     --retries 2 --output-format list \
@@ -172,6 +185,12 @@ $TASKSET $C2 "$BIN" \
     --output-filename "${PREFIX}.shard2.lst" \
     "${SRCARGS2[@]}" "$@" >> "${PREFIX}.shards.log" 2>&1 &
 PID2=$!
+echo "[+] shards started (pids $PID1, $PID2); shard output: ${PREFIX}.shards.log"
+sleep 2
+if shard_dead "$PID1" || shard_dead "$PID2"; then
+    echo "[-] a shard exited immediately -- last lines of ${PREFIX}.shards.log:" >&2
+    tail -n 15 "${PREFIX}.shards.log" 2>/dev/null || true
+fi
 
 # --- combined-speed monitor + live streaming + progress/ETA -------------
 # Samples the NIC TX counter every 2s: prints progress bar (sent/total
@@ -244,8 +263,12 @@ rm -f "${PREFIX}.chunk.tmp" 2>/dev/null || true
 
 # Print shard-log highlights (failures / ring self-heal) kept off the terminal.
 if [ -s "${PREFIX}.shards.log" ]; then
-    _hl="$(grep -E 'FAIL|ERROR|disabled|timed out' "${PREFIX}.shards.log" 2>/dev/null | head -5)" || true
+    _hl="$(grep -iE 'fail|error|disabled|timed out|failed' "${PREFIX}.shards.log" 2>/dev/null | head -5)" || true
     [ -n "$_hl" ] && printf '%s\n' "$_hl"
+fi
+if [ "$RC1" != "0" ] || [ "$RC2" != "0" ]; then
+    echo "[-] shard(s) exited with error (rc1=$RC1 rc2=$RC2) -- last lines of ${PREFIX}.shards.log:" >&2
+    tail -n 15 "${PREFIX}.shards.log" 2>/dev/null || true
 fi
 echo "[+] shard log (full): ${PREFIX}.shards.log"
 
