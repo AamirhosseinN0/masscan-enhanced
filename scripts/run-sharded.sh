@@ -44,7 +44,7 @@ if [ "$#" -eq 0 ]; then
         [ -z "$TARGET_IN" ] && echo "Target is required -- please enter one." >&2
     done
 
-    printf 'Ports (e.g. 80,443 or 1-1000) [80,443]: '
+    printf 'Ports (e.g. 80,443 / 1-1000 / 1-65535=all ports) [80,443]: '
     IFS= read -r PORTS_IN || PORTS_IN=""
     PORTS_IN="$(printf '%s' "$PORTS_IN" | tr -d ' \t\r')"
     [ -z "$PORTS_IN" ] && PORTS_IN="80,443"
