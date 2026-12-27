@@ -262,6 +262,34 @@ reset_case
 run_cli "$WORK/logO.txt" 1000 caseOout 127.0.0.1 --ports-file live2
 assert_ports "O-cli-live2-keyword" "$EXP_LIVE2" "--ports-file"
 
+# --- Case S: interactive custom section, multi-line paste -------------------
+# Paste lines until an empty line, then confirm (Enter = yes). Lines may be
+# one port per line, comma lists, ranges, spaces, and # comments.
+printf '127.0.0.1\ncustom\n8080\n443, 9000-9001\n22 # ssh\n\n\ncaseSout\n1000\n0\n' > "$WORK/inS.txt"
+reset_case
+run_interactive "$WORK/inS.txt" "$WORK/logS.txt"
+assert_ports "S-custom-paste-multiline" "22 443 8080 9000 9001"
+
+# --- Cases T/V: custom section via a file (one port per line, CRLF) ---------
+printf '9090\r\n22\r\n9090,443\r\n8000-8001\r\n' > "$CASE/scripts/custom_ports.txt"
+printf '127.0.0.1\ncustom\n@scripts/custom_ports.txt\n\n\ncaseTout\n1000\n0\n' > "$WORK/inT.txt"
+reset_case
+run_interactive "$WORK/inT.txt" "$WORK/logT.txt"
+assert_ports "T-custom-file-at-one-per-line" "22 443 8000 8001 9090"
+
+printf '127.0.0.1\ncustom\nscripts/custom_ports.txt\n\n\ncaseVout\n1000\n0\n' > "$WORK/inV.txt"
+reset_case
+run_interactive "$WORK/inV.txt" "$WORK/logV.txt"
+assert_ports "V-custom-file-bare-path" "22 443 8000 8001 9090"
+
+# --- Case U: decline at confirm -> back to Ports prompt, literal still works -
+# Menu number 5 (= detected 4 + custom) enters the custom section; answer
+# 'n' at the confirm prompt, then type a literal port at the re-asked prompt.
+printf '127.0.0.1\n5\n8080\n\nn\n443\ncaseUout\n1000\n0\n' > "$WORK/inU.txt"
+reset_case
+run_interactive "$WORK/inU.txt" "$WORK/logU.txt"
+assert_ports "U-custom-decline-then-literal" "443"
+
 # --- Case F: missing ports file must fail loudly, not silently scan --------
 reset_case
 if run_cli "$WORK/logF.txt" 1000 caseFout 127.0.0.1 \

@@ -18,7 +18,10 @@
 # detected. Interactively you get a numbered menu (1..4 in that order) to
 # select one file, or: blank (all detected), part1/part2, live1/live2,
 # parts (ports pair), livehost (livehost pair), all (every detected),
-# @<path>. CLI: --ports-file <path>, --ports-file=<path>, -p@<path>,
+# @<path> -- plus a Custom entry (next menu number, or `custom`): paste
+# your own ports over multiple lines (one per line, commas, ranges ok)
+# or give a file as the single paste line (@path), then confirm the
+# parsed unique-port count shown. CLI: --ports-file <path>, --ports-file=<path>, -p@<path>,
 # -p @<path>, -p part1/live2/... . File format: comma/whitespace
 # separated singletons and a-b ranges, '#' comments ok; duplicates and
 # overlaps between parts are merged, sorted, and compressed to ranges:
@@ -232,47 +235,116 @@ elif [ "$#" -eq 0 ]; then
     _detected_count=0
     if [ -n "$_detected_ports" ]; then
         _detected_count="$(printf '%s\n' "$_detected_ports" | grep -c .)"
-        printf '[+] detected port file(s) -- enter its number, a keyword, or press Enter for ALL detected:\n'
-        _menu_i=1
-        while IFS= read -r _df; do
-            if [ -n "$_df" ]; then printf '  %d) %s\n' "$_menu_i" "$_df"; _menu_i=$((_menu_i + 1)); fi
-        done <<< "$_detected_ports"
-        printf '     keywords: part1/part2 (ports), live1/live2 (livehost), parts/livehost (pairs), all (every file), @path; or type ports manually (a number above %s counts as a literal port)\n' "$_detected_count"
-        printf 'Ports [Enter=all %s detected]: ' "$_detected_count"
-    else
-        printf 'Ports (e.g. 80,443 / 1-1000 / 1-65535=all ports) [80,443]: '
     fi
-    IFS= read -r PORTS_IN || PORTS_IN=""
-    PORTS_IN="$(printf '%s' "$PORTS_IN" | tr -d ' \t\r')"
-    _want_import=""
-    case "$PORTS_IN" in
-        '')
-            if [ -n "$_detected_ports" ]; then _want_import="all"; else PORTS_IN="80,443"; fi ;;
-        part1|part2|parts|ports|live1|live2|livehost1|livehost2|livehost|live|liveparts|all|all-parts)
-            _want_import="$PORTS_IN" ;;
-        @*) _want_import="${PORTS_IN#@}" ;;
-        *[!0-9]*) : ;; # literal ports as typed (e.g. 80,443 / 1-1000)
-        *)
-            # Pure number: 1..detected-count selects that menu file;
-            # any larger number stays a literal port (e.g. 443).
-            _sel_num=$((10#$PORTS_IN))
-            if [ -n "$_detected_ports" ] && [ "$_sel_num" -ge 1 ] && [ "$_sel_num" -le "$_detected_count" ]; then
-                _want_import="$(printf '%s\n' "$_detected_ports" | sed -n "${_sel_num}p")"
+    while :; do
+        if [ -n "$_detected_ports" ]; then
+            printf '[+] detected port file(s) -- enter its number, a keyword, or press Enter for ALL detected:\n'
+            _menu_i=1
+            while IFS= read -r _df; do
+                if [ -n "$_df" ]; then printf '  %d) %s\n' "$_menu_i" "$_df"; _menu_i=$((_menu_i + 1)); fi
+            done <<< "$_detected_ports"
+            printf '  %d) Custom ports (paste your own ports, or enter a file)\n' "$((_detected_count + 1))"
+            printf '     keywords: part1/part2 (ports), live1/live2 (livehost), parts/livehost (pairs), all (every file), custom, @path; or type ports manually (a number above %s counts as a literal port)\n' "$((_detected_count + 1))"
+            printf 'Ports [Enter=all %s detected]: ' "$_detected_count"
+        else
+            printf 'Ports (e.g. 80,443 / 1-1000 / custom for pasted ports / 1-65535=all ports) [80,443]: '
+        fi
+        IFS= read -r PORTS_IN || PORTS_IN=""
+        PORTS_IN="$(printf '%s' "$PORTS_IN" | tr -d ' \t\r')"
+        _want_import=""; _want_custom=""
+        case "$PORTS_IN" in
+            '')
+                if [ -n "$_detected_ports" ]; then _want_import="all"; else PORTS_IN="80,443"; fi ;;
+            custom|c) _want_custom=1 ;;
+            part1|part2|parts|ports|live1|live2|livehost1|livehost2|livehost|live|liveparts|all|all-parts)
+                _want_import="$PORTS_IN" ;;
+            @*) _want_import="${PORTS_IN#@}" ;;
+            *[!0-9]*) : ;; # literal ports as typed (e.g. 80,443 / 1-1000)
+            *)
+                # Pure number: 1..detected-count selects that menu file,
+                # detected-count+1 selects Custom; larger stays literal.
+                _sel_num=$((10#$PORTS_IN))
+                if [ -n "$_detected_ports" ] && [ "$_sel_num" -ge 1 ] && [ "$_sel_num" -le "$_detected_count" ]; then
+                    _want_import="$(printf '%s\n' "$_detected_ports" | sed -n "${_sel_num}p")"
+                elif [ -n "$_detected_ports" ] && [ "$_sel_num" -eq $((_detected_count + 1)) ]; then
+                    _want_custom=1
+                fi
+                ;;
+        esac
+        if [ -n "$_want_custom" ]; then
+            printf '[+] Custom ports: paste ports (commas, spaces, ranges like 8000-8010, one per line, # comments ok),\n'
+            printf '    or enter ONE line naming a file: @path/to/ports.txt (one per line, comma list, or ranges; CRLF ok).\n'
+            printf '    Finish with an EMPTY line.\n'
+            _custom_lines=()
+            _cline=""
+            while IFS= read -r _cline || [ -n "${_cline:-}" ]; do
+                [ -z "$_cline" ] && break
+                _custom_lines+=("$_cline")
+                _cline=""
+            done
+            if [ "${#_custom_lines[@]}" -eq 0 ]; then
+                echo "[-] no custom ports entered -- choose ports again" >&2
+                continue
             fi
-            ;;
-    esac
-    if [ -n "$_want_import" ]; then
-        _resolved_ports="$(resolve_ports_ref "$_want_import")" || {
-            echo "[-] ports file not found: $_want_import (looked in ./, $SCRIPT_DIR/, $REPO_DIR/)" >&2; exit 1; }
-        _pf_sources=()
-        while IFS= read -r _pf; do [ -n "$_pf" ] && _pf_sources+=("@$_pf"); done <<< "$_resolved_ports"
-        PORTS_IN="$(ports_spec_from_sources "${_pf_sources[@]}")" || {
-            echo "[-] failed to import ports from: $(printf '%s' "$_resolved_ports" | tr '\n' ' ')" >&2; exit 1; }
-        [ -n "$PORTS_IN" ] || { echo "[-] no ports found in port file(s): $(printf '%s' "$_resolved_ports" | tr '\n' ' ')" >&2; exit 1; }
-        _nports="$(spec_port_count "$PORTS_IN")"
-        PORTS_LABEL="$(printf '%s' "$_resolved_ports" | tr '\n' ' ' | sed 's/ $//') ($_nports ports from files)"
-        echo "[+] imported $_nports ports from file(s): $PORTS_LABEL (compressed to a -p spec; nothing typed to truncate)"
-    fi
+            _custom_sources=(); _custom_via=""
+            if [ "${#_custom_lines[@]}" -eq 1 ]; then
+                _only="$(printf '%s' "${_custom_lines[0]}" | tr -d ' \t\r')"
+                case "$_only" in
+                    @*)
+                        _custom_ref="${_only#@}"
+                        _resolved="$(resolve_port_file "$_custom_ref")" || _resolved=""
+                        if [ -n "$_resolved" ]; then
+                            _custom_sources=("@$_resolved"); _custom_via="file $_resolved"
+                        else
+                            echo "[-] custom ports file not found: $_custom_ref (looked in ./, $SCRIPT_DIR/, $REPO_DIR/)" >&2
+                        fi
+                        ;;
+                    *)
+                        if _resolved="$(resolve_port_file "$_only")"; then
+                            _custom_sources=("@$_resolved"); _custom_via="file $_resolved"
+                        fi
+                        ;;
+                esac
+                if [ "${#_custom_sources[@]}" -eq 0 ] && [ "${_only#@}" != "$_only" ]; then
+                    continue
+                fi
+            fi
+            if [ "${#_custom_sources[@]}" -eq 0 ]; then
+                _custom_sources=("${_custom_lines[@]}"); _custom_via="pasted ports"
+            fi
+            PORTS_IN="$(ports_spec_from_sources "${_custom_sources[@]}")" || {
+                echo "[-] could not parse custom ports (see errors above) -- choose ports again" >&2; continue; }
+            if [ -z "$PORTS_IN" ]; then
+                echo "[-] no ports found in custom input -- choose ports again" >&2; continue
+            fi
+            _nports="$(spec_port_count "$PORTS_IN")"
+            _firstlast="$(printf '%s' "$PORTS_IN" | awk -F, '{ split($1,a,"-"); split($NF,b,"-"); last=(b[2]=="" ? b[1] : b[2]); if (a[1]==last) print a[1]; else printf "%s-%s", a[1], last }')"
+            printf '[+] custom ports (%s): %s unique ports (ports %s)\n' "$_custom_via" "$_nports" "$_firstlast"
+            printf 'Use these %s ports? [Y/n]: ' "$_nports"
+            IFS= read -r _confirm || _confirm=""
+            _confirm="$(printf '%s' "$_confirm" | tr -d ' \t\r' | tr '[:upper:]' '[:lower:]')"
+            case "$_confirm" in
+                ''|y|yes) ;;
+                *) echo "[-] custom ports discarded -- choose ports again"; continue ;;
+            esac
+            PORTS_LABEL="custom ($_custom_via, $_nports ports)"
+            echo "[+] using custom ports: $_nports unique ports"
+            break
+        fi
+        if [ -n "$_want_import" ]; then
+            _resolved_ports="$(resolve_ports_ref "$_want_import")" || {
+                echo "[-] ports file not found: $_want_import (looked in ./, $SCRIPT_DIR/, $REPO_DIR/)" >&2; exit 1; }
+            _pf_sources=()
+            while IFS= read -r _pf; do [ -n "$_pf" ] && _pf_sources+=("@$_pf"); done <<< "$_resolved_ports"
+            PORTS_IN="$(ports_spec_from_sources "${_pf_sources[@]}")" || {
+                echo "[-] failed to import ports from: $(printf '%s' "$_resolved_ports" | tr '\n' ' ')" >&2; exit 1; }
+            [ -n "$PORTS_IN" ] || { echo "[-] no ports found in port file(s): $(printf '%s' "$_resolved_ports" | tr '\n' ' ')" >&2; exit 1; }
+            _nports="$(spec_port_count "$PORTS_IN")"
+            PORTS_LABEL="$(printf '%s' "$_resolved_ports" | tr '\n' ' ' | sed 's/ $//') ($_nports ports from files)"
+            echo "[+] imported $_nports ports from file(s): $PORTS_LABEL (compressed to a -p spec; nothing typed to truncate)"
+        fi
+        break
+    done
 
     printf 'Output name [results]: '
     IFS= read -r PREFIX_IN || PREFIX_IN=""

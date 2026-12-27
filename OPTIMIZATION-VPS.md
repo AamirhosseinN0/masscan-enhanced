@@ -111,7 +111,11 @@ prompt — import them from a file instead. Four files ship in `scripts/`:
 (comma/whitespace singletons and ranges, `#` comments, CRLF tolerated).
 Interactively the prompt lists the detected files numbered 1–4 in that
 order — enter a number to use that file, press Enter for all detected,
-or type `part1`/`part2`/`live1`/`live2`/`parts`/`livehost`/`all`. On the
+or type `part1`/`part2`/`live1`/`live2`/`parts`/`livehost`/`all`. The
+next menu number (`custom`) opens a custom section: paste your own
+ports over multiple lines (one per line, commas, spaces, ranges,
+`#` comments) or enter one `@path/to/file` line (any of those formats,
+CRLF ok), then confirm the unique-port count shown. On the
 command line: `--ports-file live2`, `--ports-file masscan_ports_tcp_part1.txt`,
 `-p@masscan_livehost_tcp_part1.txt`. Files are merged, deduplicated,
 sorted and compressed into ranges, so the 6,483-port two-part list
