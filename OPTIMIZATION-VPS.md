@@ -104,6 +104,17 @@ Repeat the optimized run 3×; results must be stable and drop-free.
 # -> results.shard1.lst + results.shard2.lst, merged sorted to results.lst
 ```
 
+Long port lists (thousands of ports) truncate when typed/pasted at the
+prompt — import them from a file instead. Put
+`masscan_ports_tcp_part1.txt` and/or `masscan_ports_tcp_part2.txt` (comma
+or whitespace separated singletons/ranges, `#` comments ok) in the
+`scripts/` folder: interactively just press Enter at the Ports prompt
+(or type `part1`/`part2`/`parts`), or on the command line use
+`--ports-file masscan_ports_tcp_part1.txt` / `-p@masscan_ports_tcp_part2.txt`.
+Parts are merged, deduplicated, sorted and compressed into ranges, so a
+6,483-port two-part list becomes a ~7 KB `-p` spec. Regression test:
+`bash scripts/test-run-sharded-ports.sh` (fake masscan, no scanning).
+
 `run-sharded.sh` pins shard 1 to CPUs 0–1 and shard 2 to CPUs 2–3 via
 `taskset`, splits `--rate`, and gives each shard a disjoint
 `--adapter-port` range (16384–32767 / 32768–49151 (16384 ports each — masscan requires the source-port range size to be a power of two)) so SYN-cookie

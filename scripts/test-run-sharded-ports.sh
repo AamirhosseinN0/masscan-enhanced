@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# Regression test: port selection via masscan_ports_tcp_part1/part2.txt files.
+#
+# Why: typing/pasting thousands of ports at the interactive prompt truncates.
+# If masscan_ports_tcp_part1.txt / part2.txt sit next to run-sharded.sh (the
+# scripts folder), the ports must be imported from those files instead --
+# interactive choices part1/part2/parts/blank(=all detected), and CLI forms
+# --ports-file <path> / --ports-file=<path> / -p@<path> / -p @<path>.
+# Files use comma/whitespace separated singletons and ranges, may contain
+# '#' comments, duplicates, and unsorted entries; the import must dedupe,
+# sort, and pass a complete -p<spec> to masscan (here: a fake recording bin).
+#
+# Run on Linux/WSL/Git-Bash:  bash scripts/test-run-sharded-ports.sh
+# Exit 0 = all cases pass. No real scanning happens (fake masscan binary).
+set -uo pipefail
+
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUN_SHARDED="$SRC_DIR/run-sharded.sh"
+[ -f "$RUN_SHARDED" ] || { echo "FAIL: $RUN_SHARDED not found" >&2; exit 1; }
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/runsharded-ports-test.XXXXXX")"
+cleanup() {
+    if [ "${FAILURES:-0}" != "0" ]; then
+        echo "Test work dir kept for debugging: $WORK" >&2
+    else
+        rm -rf "$WORK"
+    fi
+}
+trap cleanup EXIT
+
+CASE="$WORK/case"
+mkdir -p "$CASE/scripts" "$CASE/bin" "$CASE/stubs"
+cp "$RUN_SHARDED" "$CASE/scripts/run-sharded.sh"
+chmod +x "$CASE/scripts/run-sharded.sh"
+
+# Synthetic part files exercising: unsorted, dup within/across files,
+# consecutive runs, an in-file range, comments, whitespace, trailing comma.
+printf '80,443,22,80\n# a comment line\n100-102, 23\n9999,\n' \
+    > "$CASE/scripts/masscan_ports_tcp_part1.txt"
+printf '443,8000-8002,23,9000\n' \
+    > "$CASE/scripts/masscan_ports_tcp_part2.txt"
+
+EXP_PART1="22 23 80 100 101 102 443 9999"
+EXP_PART2="23 443 8000 8001 8002 9000"
+EXP_BOTH="22 23 80 100 101 102 443 8000 8001 8002 9000 9999"
+
+# Fake masscan: record argv (one per line, '---' between invocations) and
+# create the --output-filename target so the wrapper's merge step succeeds.
+cat > "$CASE/bin/masscan" <<'FAKEEOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >> "$FAKE_RECORD"
+echo "---" >> "$FAKE_RECORD"
+_out=""
+_prev=""
+for _a in "$@"; do
+    if [ "$_prev" = "--output-filename" ]; then _out="$_a"; fi
+    case "$_a" in --output-filename=*) _out="${_a#*=}" ;; esac
+    _prev="$_a"
+done
+[ -n "$_out" ] && printf 'open tcp 80 127.0.0.1 1234567890\n' > "$_out"
+exit 0
+FAKEEOF
+chmod +x "$CASE/bin/masscan"
+
+# Stubs for Linux-only probes the wrapper samples (absent on Git-Bash).
+cat > "$CASE/stubs/ip" <<'STUBEOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"route show default"*) echo "default via 127.0.0.1 dev eth0 proto dhcp" ;;
+    *"link show"*) printf '2: eth0: <BROADCAST,MULTICAST> mtu 1500\n    TX: bytes packets errs dropped fifo coll carrier mcast\n    0 0 0 0 0 0 0 0\n' ;;
+    *) : ;;
+esac
+exit 0
+STUBEOF
+cat > "$CASE/stubs/nproc" <<'STUBEOF'
+#!/usr/bin/env bash
+echo 4
+STUBEOF
+# taskset stub: drop "-c <cpulist>" and exec the rest. Linux always ships
+# util-linux taskset; Git-Bash does not, and the wrapper only pins CPUs
+# through it (a missing taskset must not derail the port assertions).
+cat > "$CASE/stubs/taskset" <<'STUBEOF'
+#!/usr/bin/env bash
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -c) shift 2 ;;
+        *) break ;;
+    esac
+done
+exec "$@"
+STUBEOF
+chmod +x "$CASE/stubs/ip" "$CASE/stubs/nproc" "$CASE/stubs/taskset"
+
+RECORD="$WORK/record.txt"
+FAILURES=0
+
+expand_spec() { # $1 = comma spec (singletons and a-b ranges) -> sorted numbers
+    printf '%s' "$1" | tr ',' '\n' | awk -F- '
+        NF==1 { print $1 }
+        NF==2 { for (i=$1; i<=$2; i++) print i }' | sort -n -u | tr '\n' ' ' | sed 's/ $//'
+}
+
+reset_case() {
+    : > "$RECORD"
+    rm -f "$CASE"/case*.lst "$CASE"/case*.shards.log "$CASE"/.run-sharded.state \
+          "$CASE"/.run-sharded.state.tmp "$CASE"/*.chunk.tmp 2>/dev/null || true
+}
+
+# first_port_spec: print the spec of the first -p<spec> or -p <spec> in $RECORD
+first_port_spec() {
+    awk '/^-p$/ { getline; sub(/^-p/, ""); print; exit }
+         /^-p/   { sub(/^-p/, ""); print; exit }' "$RECORD"
+}
+
+assert_ports() { # $1 case name, $2 expected expanded set, $3 record-grep-must-not-match (or '')
+    local name="$1" expected="$2" forbid="${3:-}" spec got
+    spec="$(first_port_spec)"
+    if [ -z "$spec" ]; then
+        echo "FAIL $name: no -p spec reached masscan; recorded argv:" >&2
+        sed 's/^/    /' "$RECORD" >&2
+        FAILURES=$((FAILURES + 1)); return
+    fi
+    got="$(expand_spec "$spec")"
+    if [ "$got" != "$expected" ]; then
+        echo "FAIL $name: expanded -p ports differ" >&2
+        echo "  spec:     $spec" >&2
+        echo "  got:      $got" >&2
+        echo "  expected: $expected" >&2
+        FAILURES=$((FAILURES + 1)); return
+    fi
+    if [ -n "$forbid" ] && grep -q -- "$forbid" "$RECORD"; then
+        echo "FAIL $name: '$forbid' leaked through to masscan argv" >&2
+        FAILURES=$((FAILURES + 1)); return
+    fi
+    echo "PASS $name: -p spec expands to expected $expected"
+}
+
+run_interactive() { # $1 stdin-lines file, $2 log file
+    ( cd "$CASE" && FAKE_RECORD="$RECORD" PATH="$CASE/stubs:$PATH" \
+        bash scripts/run-sharded.sh < "$1" > "$2" 2>&1 )
+}
+run_cli() { # remaining args are masscan-args style; $1 = log file
+    local log="$1"; shift
+    ( cd "$CASE" && FAKE_RECORD="$RECORD" PATH="$CASE/stubs:$PATH" \
+        bash scripts/run-sharded.sh "$@" > "$log" 2>&1 )
+}
+
+# --- Case A: interactive, blank ports => all detected part files ----------
+printf '127.0.0.1\n\ncaseAout\n1000\n0\n' > "$WORK/inA.txt"
+reset_case
+run_interactive "$WORK/inA.txt" "$WORK/logA.txt"
+assert_ports "A-interactive-blank-uses-detected-parts" "$EXP_BOTH"
+
+# --- Case B: interactive, explicit part2 -----------------------------------
+printf '127.0.0.1\npart2\ncaseBout\n1000\n0\n' > "$WORK/inB.txt"
+reset_case
+run_interactive "$WORK/inB.txt" "$WORK/logB.txt"
+assert_ports "B-interactive-part2" "$EXP_PART2"
+
+# --- Case C: CLI --ports-file <path> ---------------------------------------
+reset_case
+run_cli "$WORK/logC.txt" 1000 caseCout 127.0.0.1 \
+    --ports-file scripts/masscan_ports_tcp_part1.txt
+assert_ports "C-cli-ports-file-part1" "$EXP_PART1" "--ports-file"
+
+# --- Case D: CLI -p@<path> --------------------------------------------------
+reset_case
+run_cli "$WORK/logD.txt" 1000 caseDout 127.0.0.1 \
+    -p@scripts/masscan_ports_tcp_part2.txt
+assert_ports "D-cli-at-file-part2" "$EXP_PART2"
+
+# --- Case E: regression -- typed literal ports still pass through ---------
+printf '127.0.0.1\n80,443\ncaseEout\n1000\n0\n' > "$WORK/inE.txt"
+reset_case
+run_interactive "$WORK/inE.txt" "$WORK/logE.txt"
+assert_ports "E-typed-literal-ports" "80 443"
+
+# --- Case G: CLI literal -p merged with a ports file -----------------------
+reset_case
+run_cli "$WORK/logG.txt" 1000 caseGout 127.0.0.1 -p9001 \
+    --ports-file scripts/masscan_ports_tcp_part1.txt
+assert_ports "G-cli-literal-plus-file-merges" "22 23 80 100 101 102 443 9001 9999" "--ports-file"
+
+# --- Case H: CLI --ports-file=<path> equals form ----------------------------
+reset_case
+run_cli "$WORK/logH.txt" 1000 caseHout 127.0.0.1 \
+    --ports-file=scripts/masscan_ports_tcp_part2.txt
+assert_ports "H-cli-ports-file-equals-form" "$EXP_PART2" "--ports-file"
+
+# --- Case F: missing ports file must fail loudly, not silently scan --------
+reset_case
+if run_cli "$WORK/logF.txt" 1000 caseFout 127.0.0.1 \
+        --ports-file scripts/does-not-exist.txt; then
+    echo "FAIL F-missing-ports-file: exited 0 with a nonexistent ports file" >&2
+    FAILURES=$((FAILURES + 1))
+elif grep -q "does-not-exist" "$WORK/logF.txt"; then
+    echo "PASS F-missing-ports-file: nonzero exit, error names the file"
+else
+    echo "FAIL F-missing-ports-file: nonzero exit but error does not name the file:" >&2
+    sed 's/^/    /' "$WORK/logF.txt" >&2
+    FAILURES=$((FAILURES + 1))
+fi
+
+if [ "$FAILURES" -ne 0 ]; then
+    echo "RESULT: $FAILURES case(s) FAILED" >&2
+    exit 1
+fi
+echo "RESULT: all port-file cases passed"

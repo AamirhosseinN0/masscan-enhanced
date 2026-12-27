@@ -11,6 +11,16 @@
 #   ./scripts/run-sharded.sh <total_rate> <output_prefix> <masscan args...>
 # Example:
 #   ./scripts/run-sharded.sh 400000 results 10.0.0.0/8 -p80,443
+# Ports from file (a long typed/pasted port list truncates at the prompt):
+# put masscan_ports_tcp_part1.txt and/or masscan_ports_tcp_part2.txt in
+# this scripts folder and import them instead of typing the ports --
+# interactive choices: blank (all detected files), part1, part2, parts,
+# @<path>; CLI: --ports-file <path>, --ports-file=<path>, -p@<path>,
+# -p @<path>, -p part1/part2/parts. File format: comma/whitespace
+# separated singletons and a-b ranges, '#' comments ok; duplicates and
+# overlaps between parts are merged, sorted, and compressed to ranges:
+#   ./scripts/run-sharded.sh 400000 results targets.txt \
+#       --ports-file masscan_ports_tcp_part1.txt
 # Target may also be a text file of CIDRs/ranges/IPs (one per line,
 # '#' comments and blank lines ok) -- auto-detected and passed as -iL:
 #   ./scripts/run-sharded.sh 400000 results targets.txt -p80,443
@@ -39,6 +49,101 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 if [ -z "${MASSCAN_BIN:-}" ] && [ ! -x "$BIN" ] && [ -x "$REPO_DIR/bin/masscan" ]; then
     BIN="$REPO_DIR/bin/masscan"
 fi
+
+# --- ports from file: masscan_ports_tcp_part1.txt / part2.txt -------------
+# Typing/pasting thousands of ports truncates (prompt line limits, argv
+# length), so when the part files sit next to this script (scripts/), the
+# ports are imported from them. Accepted references: part1, part2, parts
+# (= every detected part file), all, all-parts, or a file path (searched
+# as given, then in the scripts folder, then in the repo root). File
+# format: comma/whitespace separated singletons and a-b ranges, '#'
+# comments to end of line; an optional T: prefix per token is stripped.
+# Imported ports are deduplicated, sorted, and compressed to ranges
+# (e.g. 6483 singletons -> a ~7 KB -p spec instead of a ~32 KB one).
+PORTS_PART1="masscan_ports_tcp_part1.txt"
+PORTS_PART2="masscan_ports_tcp_part2.txt"
+
+resolve_port_file() { # $1 = name/path -> echo first existing path, or return 1
+    local _p="${1:-}" _cand
+    [ -n "$_p" ] || return 1
+    for _cand in "$_p" "$SCRIPT_DIR/$(basename -- "$_p")" "$REPO_DIR/$(basename -- "$_p")" "$SCRIPT_DIR/$_p" "$REPO_DIR/$_p"; do
+        if [ -f "$_cand" ]; then printf '%s\n' "$_cand"; return 0; fi
+    done
+    return 1
+}
+
+resolve_ports_ref() { # $1 = part1|part2|parts|all|all-parts|<path> -> paths, one per line
+    local _found=0 _f
+    case "$1" in
+        part1)
+            resolve_port_file "$PORTS_PART1" ;;
+        part2)
+            resolve_port_file "$PORTS_PART2" ;;
+        parts|all|all-parts)
+            for _f in "$PORTS_PART1" "$PORTS_PART2"; do
+                if resolve_port_file "$_f"; then _found=1; fi
+            done
+            [ "$_found" = 1 ] ;;
+        *)
+            resolve_port_file "$1" ;;
+    esac
+}
+
+detect_part_files() { # echo detected part1/part2 paths (0, 1 or 2 lines)
+    local _f
+    for _f in "$PORTS_PART1" "$PORTS_PART2"; do
+        resolve_port_file "$_f" || true
+    done
+}
+
+ports_spec_from_sources() { # sources: @<file> or literal spec -> normalized -p spec
+    {
+        local _s
+        for _s in "$@"; do
+            case "$_s" in
+                @*) cat -- "${_s#@}" ;;
+                *) printf '%s\n' "$_s" ;;
+            esac
+        done
+    } | awk '
+        {
+            sub(/#.*/, "")
+            gsub(/[,;]/, " ", $0)
+            for (i=1; i<=NF; i++) {
+                tok=$i
+                if (tok ~ /^[A-Za-z]:/) {
+                    p=substr(tok,1,1)
+                    if (p!="T" && p!="t") { print "[-] unsupported protocol-prefixed port token: " tok > "/dev/stderr"; bad=1; continue }
+                    tok=substr(tok,3)
+                }
+                if (tok ~ /^[0-9]+$/) { lo=hi=tok+0 }
+                else if (tok ~ /^[0-9]+-[0-9]+$/) { split(tok,a,"-"); lo=a[1]+0; hi=a[2]+0 }
+                else { print "[-] invalid port token: " tok > "/dev/stderr"; bad=1; continue }
+                if (lo<1 || hi>65535 || lo>hi) { print "[-] port out of range: " tok > "/dev/stderr"; bad=1; continue }
+                for (n=lo; n<=hi; n++) print n
+            }
+        }
+        END { if (bad) exit 1 }
+    ' | sort -n -u | awk '
+        function emit() { printf "%s%s", (started ? "," : ""), (lo==prev ? lo : lo "-" prev); started=1 }
+        NF==0 { next }
+        count==0 { lo=prev=$1+0; count=1; next }
+        { p=$1+0; if (p==prev+1) { prev=p; next } emit(); lo=prev=p }
+        END { if (count) { emit(); printf "\n" } }
+    '
+}
+
+spec_port_count() { # $1 = normalized spec -> expanded port count
+    printf '%s' "$1" | awk -F, '{ for (i=1; i<=NF; i++) { if ($i=="") continue; split($i,a,"-"); c += (a[2]=="" ? 1 : a[2]-a[1]+1) } } END { print c+0 }'
+}
+
+_pf_sources=()
+add_ports_ref() { # $1 = part1|part2|parts|all|all-parts|<path>; appends "@path" to _pf_sources
+    local _ref="$1" _resolved _f
+    _resolved="$(resolve_ports_ref "$_ref")" || {
+        echo "[-] ports file not found: $_ref (looked in ./, $SCRIPT_DIR/, $REPO_DIR/)" >&2; return 1; }
+    while IFS= read -r _f; do [ -n "$_f" ] && _pf_sources+=("@$_f"); done <<< "$_resolved"
+}
 
 # --- resume an interrupted previous scan ---------------------------------
 # .run-sharded.state (cwd) is written at scan start and updated by the
@@ -89,10 +194,35 @@ elif [ "$#" -eq 0 ]; then
         [ -z "$TARGET_IN" ] && echo "Target is required -- please enter one." >&2
     done
 
-    printf 'Ports (e.g. 80,443 / 1-1000 / 1-65535=all ports) [80,443]: '
+    PORTS_LABEL=""
+    _detected_ports="$(detect_part_files)"
+    if [ -n "$_detected_ports" ]; then
+        printf '[+] detected port file(s) next to this script: %s -- Enter imports all detected, or type part1/part2/parts/@file, or type ports manually\n' "$(printf '%s' "$_detected_ports" | tr '\n' ' ' | sed 's/ $//')"
+        printf 'Ports (e.g. 80,443 / 1-1000 / part1 / part2 / parts) [parts from files]: '
+    else
+        printf 'Ports (e.g. 80,443 / 1-1000 / 1-65535=all ports) [80,443]: '
+    fi
     IFS= read -r PORTS_IN || PORTS_IN=""
     PORTS_IN="$(printf '%s' "$PORTS_IN" | tr -d ' \t\r')"
-    [ -z "$PORTS_IN" ] && PORTS_IN="80,443"
+    _want_import=""
+    case "$PORTS_IN" in
+        '')
+            if [ -n "$_detected_ports" ]; then _want_import="parts"; else PORTS_IN="80,443"; fi ;;
+        part1|part2|parts|all|all-parts) _want_import="$PORTS_IN" ;;
+        @*) _want_import="${PORTS_IN#@}" ;;
+    esac
+    if [ -n "$_want_import" ]; then
+        _resolved_ports="$(resolve_ports_ref "$_want_import")" || {
+            echo "[-] ports file not found: $_want_import (looked in ./, $SCRIPT_DIR/, $REPO_DIR/)" >&2; exit 1; }
+        _pf_sources=()
+        while IFS= read -r _pf; do [ -n "$_pf" ] && _pf_sources+=("@$_pf"); done <<< "$_resolved_ports"
+        PORTS_IN="$(ports_spec_from_sources "${_pf_sources[@]}")" || {
+            echo "[-] failed to import ports from: $(printf '%s' "$_resolved_ports" | tr '\n' ' ')" >&2; exit 1; }
+        [ -n "$PORTS_IN" ] || { echo "[-] no ports found in port file(s): $(printf '%s' "$_resolved_ports" | tr '\n' ' ')" >&2; exit 1; }
+        _nports="$(spec_port_count "$PORTS_IN")"
+        PORTS_LABEL="$(printf '%s' "$_resolved_ports" | tr '\n' ' ' | sed 's/ $//') ($_nports ports from files)"
+        echo "[+] imported $_nports ports from file(s): $PORTS_LABEL (compressed to a -p spec; nothing typed to truncate)"
+    fi
 
     printf 'Output name [results]: '
     IFS= read -r PREFIX_IN || PREFIX_IN=""
@@ -122,7 +252,7 @@ elif [ "$#" -eq 0 ]; then
     [ -z "$RETRIES_IN" ] && RETRIES_IN="2"
     [ "$RETRIES_IN" -gt 999 ] && RETRIES_IN="999"
 
-    echo "[+] interactive scan: target=$TARGET_IN ports=$PORTS_IN output=${PREFIX_IN}.lst total_rate=$RATE_IN retries=$RETRIES_IN"
+    echo "[+] interactive scan: target=$TARGET_IN ports=${PORTS_LABEL:-$PORTS_IN} output=${PREFIX_IN}.lst total_rate=$RATE_IN retries=$RETRIES_IN"
     set -- "$RATE_IN" "$PREFIX_IN" "$TARGET_IN" "-p$PORTS_IN" "--retries" "$RETRIES_IN"
 elif [ "$#" -lt 3 ]; then
     echo "usage: $0 <total_rate> <output_prefix> <masscan args...>" >&2
@@ -130,6 +260,63 @@ elif [ "$#" -lt 3 ]; then
     exit 1
 fi
 RATE=$1; PREFIX=$2; shift 2
+
+# --- ports-file import (CLI): rewrite file-based port specs to one -p<spec> --
+# Handles --ports-file <path>|=<path>, -p @<path>, -p@<path>, --ports=@<path>
+# and -p part1/part2/parts. Literal -p specs are merged into the same
+# normalized spec when any file ref is present. No file ref -> args untouched.
+_pf_literals=()
+_pf_sources=()
+_pf_scan=("$@")
+_pf_i=0
+while [ "$_pf_i" -lt "${#_pf_scan[@]}" ]; do
+    _pf_tok="${_pf_scan[$_pf_i]}"
+    case "$_pf_tok" in
+        --ports-file|-p|--ports)
+            if [ $((_pf_i + 1)) -ge "${#_pf_scan[@]}" ]; then
+                if [ "$_pf_tok" = "--ports-file" ]; then
+                    echo "[-] --ports-file needs a file argument" >&2; exit 1
+                fi
+                break
+            fi
+            _pf_i=$((_pf_i + 1)); _pf_ref="${_pf_scan[$_pf_i]}"
+            case "$_pf_ref" in
+                @*) add_ports_ref "${_pf_ref#@}" || exit 1 ;;
+                part1|part2|parts|all|all-parts) add_ports_ref "$_pf_ref" || exit 1 ;;
+                *) if [ "$_pf_tok" = "--ports-file" ]; then add_ports_ref "$_pf_ref" || exit 1; else _pf_literals+=("$_pf_ref"); fi ;;
+            esac
+            ;;
+        --ports-file=*) add_ports_ref "${_pf_tok#*=}" || exit 1 ;;
+        -p@*|--ports=@*) add_ports_ref "${_pf_tok#*@}" || exit 1 ;;
+        --ports=*) _pf_literals+=("${_pf_tok#*=}") ;;
+        -p*)
+            _pf_rest="${_pf_tok#-p}"
+            case "$_pf_rest" in
+                part1|part2|parts|all|all-parts) add_ports_ref "$_pf_rest" || exit 1 ;;
+                *) _pf_literals+=("$_pf_rest") ;;
+            esac
+            ;;
+    esac
+    _pf_i=$((_pf_i + 1))
+done
+if [ "${#_pf_sources[@]}" -gt 0 ]; then
+    _pf_all=("${_pf_sources[@]}" "${_pf_literals[@]}")
+    _pf_spec="$(ports_spec_from_sources "${_pf_all[@]}")" || {
+        echo "[-] failed to import ports from port file(s): ${_pf_sources[*]} (see errors above)" >&2; exit 1; }
+    [ -n "$_pf_spec" ] || { echo "[-] no ports found in port file(s): ${_pf_sources[*]}" >&2; exit 1; }
+    declare -a _pf_newargs=()
+    _pf_i=0
+    while [ "$_pf_i" -lt "${#_pf_scan[@]}" ]; do
+        _pf_tok="${_pf_scan[$_pf_i]}"
+        case "$_pf_tok" in
+            --ports-file|-p|--ports) _pf_i=$((_pf_i + 2)) ;;
+            --ports-file=*|-p*|--ports*|-p@*) _pf_i=$((_pf_i + 1)) ;;
+            *) _pf_newargs+=("$_pf_tok"); _pf_i=$((_pf_i + 1)) ;;
+        esac
+    done
+    set -- "${_pf_newargs[@]}" "-p$_pf_spec"
+    echo "[+] imported $(spec_port_count "$_pf_spec") ports merged from file(s): ${_pf_sources[*]//@/} -> masscan -p<compressed spec>"
+fi
 
 # If the target argument is an existing regular file, treat it as a
 # masscan -iL target list (one CIDR/range/IP per line). A bare filename
