@@ -39,10 +39,18 @@ printf '80,443,22,80\n# a comment line\n100-102, 23\n9999,\n' \
     > "$CASE/scripts/masscan_ports_tcp_part1.txt"
 printf '443,8000-8002,23,9000\n' \
     > "$CASE/scripts/masscan_ports_tcp_part2.txt"
+printf '22,8080\n' \
+    > "$CASE/scripts/masscan_livehost_tcp_part1.txt"
+printf '443,9000-9001\n' \
+    > "$CASE/scripts/masscan_livehost_tcp_part2.txt"
 
 EXP_PART1="22 23 80 100 101 102 443 9999"
 EXP_PART2="23 443 8000 8001 8002 9000"
 EXP_BOTH="22 23 80 100 101 102 443 8000 8001 8002 9000 9999"
+EXP_LIVE1="22 8080"
+EXP_LIVE2="443 9000 9001"
+EXP_LIVEHOST="22 443 8080 9000 9001"
+EXP_ALL4="22 23 80 100 101 102 443 8000 8001 8002 8080 9000 9001 9999"
 
 # Fake masscan: record argv (one per line, '---' between invocations) and
 # create the --output-filename target so the wrapper's merge step succeeds.
@@ -149,7 +157,7 @@ run_cli() { # remaining args are masscan-args style; $1 = log file
 printf '127.0.0.1\n\ncaseAout\n1000\n0\n' > "$WORK/inA.txt"
 reset_case
 run_interactive "$WORK/inA.txt" "$WORK/logA.txt"
-assert_ports "A-interactive-blank-uses-detected-parts" "$EXP_BOTH"
+assert_ports "A-interactive-blank-uses-all-detected" "$EXP_ALL4"
 
 # --- Case B: interactive, explicit part2 -----------------------------------
 printf '127.0.0.1\npart2\ncaseBout\n1000\n0\n' > "$WORK/inB.txt"
@@ -222,6 +230,37 @@ run_cli "$WORK/logL.txt" 1000 caseLout 127.0.0.1 \
     --ports-file scripts/masscan_ports_tcp_part2.txt \
     --ports-file scripts/bom2_ports.txt
 assert_ports "L-bom-second-file" "23 443 8000 8001 8002 9000 9090" "--ports-file"
+
+# --- Case M: interactive menu number 3 = livehost part1 ----------------------
+# Detected catalogue order: 1 ports part1, 2 ports part2, 3 livehost part1,
+# 4 livehost part2 (only files present are numbered).
+printf '127.0.0.1\n3\ncaseMout\n1000\n0\n' > "$WORK/inM.txt"
+reset_case
+run_interactive "$WORK/inM.txt" "$WORK/logM.txt"
+assert_ports "M-menu-3-livehost-part1" "$EXP_LIVE1"
+
+# --- Case P: interactive menu number 1 = ports part1 -------------------------
+printf '127.0.0.1\n1\ncasePout\n1000\n0\n' > "$WORK/inP.txt"
+reset_case
+run_interactive "$WORK/inP.txt" "$WORK/logP.txt"
+assert_ports "P-menu-1-ports-part1" "$EXP_PART1"
+
+# --- Case N: interactive livehost keyword = both livehost parts --------------
+printf '127.0.0.1\nlivehost\ncaseNout\n1000\n0\n' > "$WORK/inN.txt"
+reset_case
+run_interactive "$WORK/inN.txt" "$WORK/logN.txt"
+assert_ports "N-interactive-livehost-pair" "$EXP_LIVEHOST"
+
+# --- Case R: interactive parts keyword still = ports pair only ---------------
+printf '127.0.0.1\nparts\ncaseRout\n1000\n0\n' > "$WORK/inR.txt"
+reset_case
+run_interactive "$WORK/inR.txt" "$WORK/logR.txt"
+assert_ports "R-interactive-parts-pair" "$EXP_BOTH"
+
+# --- Case O: CLI --ports-file live2 keyword ----------------------------------
+reset_case
+run_cli "$WORK/logO.txt" 1000 caseOout 127.0.0.1 --ports-file live2
+assert_ports "O-cli-live2-keyword" "$EXP_LIVE2" "--ports-file"
 
 # --- Case F: missing ports file must fail loudly, not silently scan --------
 reset_case

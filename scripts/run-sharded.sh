@@ -12,11 +12,14 @@
 # Example:
 #   ./scripts/run-sharded.sh 400000 results 10.0.0.0/8 -p80,443
 # Ports from file (a long typed/pasted port list truncates at the prompt):
-# put masscan_ports_tcp_part1.txt and/or masscan_ports_tcp_part2.txt in
-# this scripts folder and import them instead of typing the ports --
-# interactive choices: blank (all detected files), part1, part2, parts,
-# @<path>; CLI: --ports-file <path>, --ports-file=<path>, -p@<path>,
-# -p @<path>, -p part1/part2/parts. File format: comma/whitespace
+# four port lists ship in this scripts folder -- masscan_ports_tcp_part1.txt,
+# masscan_ports_tcp_part2.txt, masscan_livehost_tcp_part1.txt and
+# masscan_livehost_tcp_part2.txt -- and any of them placed in scripts/ is
+# detected. Interactively you get a numbered menu (1..4 in that order) to
+# select one file, or: blank (all detected), part1/part2, live1/live2,
+# parts (ports pair), livehost (livehost pair), all (every detected),
+# @<path>. CLI: --ports-file <path>, --ports-file=<path>, -p@<path>,
+# -p @<path>, -p part1/live2/... . File format: comma/whitespace
 # separated singletons and a-b ranges, '#' comments ok; duplicates and
 # overlaps between parts are merged, sorted, and compressed to ranges:
 #   ./scripts/run-sharded.sh 400000 results targets.txt \
@@ -63,6 +66,11 @@ fi
 # (e.g. 6483 singletons -> a ~7 KB -p spec instead of a ~32 KB one).
 PORTS_PART1="masscan_ports_tcp_part1.txt"
 PORTS_PART2="masscan_ports_tcp_part2.txt"
+LIVEHOST_PART1="masscan_livehost_tcp_part1.txt"
+LIVEHOST_PART2="masscan_livehost_tcp_part2.txt"
+# Catalogue order = interactive menu order (numbers assigned to detected
+# files only, in this order).
+PORT_FILE_CATALOGUE=("$PORTS_PART1" "$PORTS_PART2" "$LIVEHOST_PART1" "$LIVEHOST_PART2")
 
 resolve_port_file() { # $1 = name/path -> echo first existing path, or return 1
     local _p="${1:-}" _cand
@@ -73,15 +81,28 @@ resolve_port_file() { # $1 = name/path -> echo first existing path, or return 1
     return 1
 }
 
-resolve_ports_ref() { # $1 = part1|part2|parts|all|all-parts|<path> -> paths, one per line
+resolve_ports_ref() { # $1 = keyword|path -> paths, one per line
+    # Keywords: part1/part2 = ports halves, live1/live2 = livehost halves,
+    # parts|ports = both ports files, livehost|live|liveparts = both
+    # livehost files, all|all-parts = every detected catalogue file.
     local _found=0 _f
     case "$1" in
-        part1)
-            resolve_port_file "$PORTS_PART1" ;;
-        part2)
-            resolve_port_file "$PORTS_PART2" ;;
-        parts|all|all-parts)
+        part1) resolve_port_file "$PORTS_PART1" ;;
+        part2) resolve_port_file "$PORTS_PART2" ;;
+        live1|livehost1) resolve_port_file "$LIVEHOST_PART1" ;;
+        live2|livehost2) resolve_port_file "$LIVEHOST_PART2" ;;
+        parts|ports)
             for _f in "$PORTS_PART1" "$PORTS_PART2"; do
+                if resolve_port_file "$_f"; then _found=1; fi
+            done
+            [ "$_found" = 1 ] ;;
+        livehost|live|liveparts)
+            for _f in "$LIVEHOST_PART1" "$LIVEHOST_PART2"; do
+                if resolve_port_file "$_f"; then _found=1; fi
+            done
+            [ "$_found" = 1 ] ;;
+        all|all-parts|everything)
+            for _f in "${PORT_FILE_CATALOGUE[@]}"; do
                 if resolve_port_file "$_f"; then _found=1; fi
             done
             [ "$_found" = 1 ] ;;
@@ -90,9 +111,9 @@ resolve_ports_ref() { # $1 = part1|part2|parts|all|all-parts|<path> -> paths, on
     esac
 }
 
-detect_part_files() { # echo detected part1/part2 paths (0, 1 or 2 lines)
+detect_port_files() { # echo detected catalogue paths, in menu order
     local _f
-    for _f in "$PORTS_PART1" "$PORTS_PART2"; do
+    for _f in "${PORT_FILE_CATALOGUE[@]}"; do
         resolve_port_file "$_f" || true
     done
 }
@@ -207,10 +228,17 @@ elif [ "$#" -eq 0 ]; then
     done
 
     PORTS_LABEL=""
-    _detected_ports="$(detect_part_files)"
+    _detected_ports="$(detect_port_files)"
+    _detected_count=0
     if [ -n "$_detected_ports" ]; then
-        printf '[+] detected port file(s) next to this script: %s -- Enter imports all detected, or type part1/part2/parts/@file, or type ports manually\n' "$(printf '%s' "$_detected_ports" | tr '\n' ' ' | sed 's/ $//')"
-        printf 'Ports (e.g. 80,443 / 1-1000 / part1 / part2 / parts) [parts from files]: '
+        _detected_count="$(printf '%s\n' "$_detected_ports" | grep -c .)"
+        printf '[+] detected port file(s) -- enter its number, a keyword, or press Enter for ALL detected:\n'
+        _menu_i=1
+        while IFS= read -r _df; do
+            if [ -n "$_df" ]; then printf '  %d) %s\n' "$_menu_i" "$_df"; _menu_i=$((_menu_i + 1)); fi
+        done <<< "$_detected_ports"
+        printf '     keywords: part1/part2 (ports), live1/live2 (livehost), parts/livehost (pairs), all (every file), @path; or type ports manually (a number above %s counts as a literal port)\n' "$_detected_count"
+        printf 'Ports [Enter=all %s detected]: ' "$_detected_count"
     else
         printf 'Ports (e.g. 80,443 / 1-1000 / 1-65535=all ports) [80,443]: '
     fi
@@ -219,9 +247,19 @@ elif [ "$#" -eq 0 ]; then
     _want_import=""
     case "$PORTS_IN" in
         '')
-            if [ -n "$_detected_ports" ]; then _want_import="parts"; else PORTS_IN="80,443"; fi ;;
-        part1|part2|parts|all|all-parts) _want_import="$PORTS_IN" ;;
+            if [ -n "$_detected_ports" ]; then _want_import="all"; else PORTS_IN="80,443"; fi ;;
+        part1|part2|parts|ports|live1|live2|livehost1|livehost2|livehost|live|liveparts|all|all-parts)
+            _want_import="$PORTS_IN" ;;
         @*) _want_import="${PORTS_IN#@}" ;;
+        *[!0-9]*) : ;; # literal ports as typed (e.g. 80,443 / 1-1000)
+        *)
+            # Pure number: 1..detected-count selects that menu file;
+            # any larger number stays a literal port (e.g. 443).
+            _sel_num=$((10#$PORTS_IN))
+            if [ -n "$_detected_ports" ] && [ "$_sel_num" -ge 1 ] && [ "$_sel_num" -le "$_detected_count" ]; then
+                _want_import="$(printf '%s\n' "$_detected_ports" | sed -n "${_sel_num}p")"
+            fi
+            ;;
     esac
     if [ -n "$_want_import" ]; then
         _resolved_ports="$(resolve_ports_ref "$_want_import")" || {
@@ -294,7 +332,7 @@ while [ "$_pf_i" -lt "${#_pf_scan[@]}" ]; do
             _pf_i=$((_pf_i + 1)); _pf_ref="${_pf_scan[$_pf_i]}"
             case "$_pf_ref" in
                 @*) add_ports_ref "${_pf_ref#@}" || exit 1 ;;
-                part1|part2|parts|all|all-parts) add_ports_ref "$_pf_ref" || exit 1 ;;
+                part1|part2|parts|ports|live1|live2|livehost1|livehost2|livehost|live|liveparts|all|all-parts) add_ports_ref "$_pf_ref" || exit 1 ;;
                 *) if [ "$_pf_tok" = "--ports-file" ]; then add_ports_ref "$_pf_ref" || exit 1; else _pf_literals+=("$_pf_ref"); fi ;;
             esac
             ;;
@@ -304,7 +342,7 @@ while [ "$_pf_i" -lt "${#_pf_scan[@]}" ]; do
         -p*)
             _pf_rest="${_pf_tok#-p}"
             case "$_pf_rest" in
-                part1|part2|parts|all|all-parts) add_ports_ref "$_pf_rest" || exit 1 ;;
+                part1|part2|parts|ports|live1|live2|livehost1|livehost2|livehost|live|liveparts|all|all-parts) add_ports_ref "$_pf_rest" || exit 1 ;;
                 *) _pf_literals+=("$_pf_rest") ;;
             esac
             ;;

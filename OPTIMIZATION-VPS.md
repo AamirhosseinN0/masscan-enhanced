@@ -105,14 +105,17 @@ Repeat the optimized run 3×; results must be stable and drop-free.
 ```
 
 Long port lists (thousands of ports) truncate when typed/pasted at the
-prompt — import them from a file instead. Put
-`masscan_ports_tcp_part1.txt` and/or `masscan_ports_tcp_part2.txt` (comma
-or whitespace separated singletons/ranges, `#` comments ok) in the
-`scripts/` folder: interactively just press Enter at the Ports prompt
-(or type `part1`/`part2`/`parts`), or on the command line use
-`--ports-file masscan_ports_tcp_part1.txt` / `-p@masscan_ports_tcp_part2.txt`.
-Parts are merged, deduplicated, sorted and compressed into ranges, so a
-6,483-port two-part list becomes a ~7 KB `-p` spec. Regression test:
+prompt — import them from a file instead. Four files ship in `scripts/`:
+`masscan_ports_tcp_part1.txt`, `masscan_ports_tcp_part2.txt`,
+`masscan_livehost_tcp_part1.txt`, `masscan_livehost_tcp_part2.txt`
+(comma/whitespace singletons and ranges, `#` comments, CRLF tolerated).
+Interactively the prompt lists the detected files numbered 1–4 in that
+order — enter a number to use that file, press Enter for all detected,
+or type `part1`/`part2`/`live1`/`live2`/`parts`/`livehost`/`all`. On the
+command line: `--ports-file live2`, `--ports-file masscan_ports_tcp_part1.txt`,
+`-p@masscan_livehost_tcp_part1.txt`. Files are merged, deduplicated,
+sorted and compressed into ranges, so the 6,483-port two-part list
+becomes a ~7 KB `-p` spec. Regression test:
 `bash scripts/test-run-sharded-ports.sh` (fake masscan, no scanning).
 
 `run-sharded.sh` pins shard 1 to CPUs 0–1 and shard 2 to CPUs 2–3 via
