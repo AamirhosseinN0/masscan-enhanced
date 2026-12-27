@@ -58,6 +58,7 @@ fi
 # as given, then in the scripts folder, then in the repo root). File
 # format: comma/whitespace separated singletons and a-b ranges, '#'
 # comments to end of line; an optional T: prefix per token is stripped.
+# CRLF line endings and a UTF-8 BOM are tolerated (Windows-made files).
 # Imported ports are deduplicated, sorted, and compressed to ranges
 # (e.g. 6483 singletons -> a ~7 KB -p spec instead of a ~32 KB one).
 PORTS_PART1="masscan_ports_tcp_part1.txt"
@@ -107,10 +108,21 @@ ports_spec_from_sources() { # sources: @<file> or literal spec -> normalized -p 
         done
     } | awk '
         {
-            sub(/#.*/, "")
-            gsub(/[,;]/, " ", $0)
-            for (i=1; i<=NF; i++) {
-                tok=$i
+            # Tokenize explicitly with split(): relying on $0 re-splitting
+            # after sub/gsub is not portable across awks, and a CR from
+            # CRLF (Windows-made) files would glue to the last token of
+            # the line ("2411\r" -> invalid port token) under Linux awk.
+            # [:space:] includes CR, so CRLF files parse cleanly.
+            line = $0
+            sub(/#.*/, "", line)
+            ntok = split(line, parts, /[,;[:space:]]+/)
+            for (i=1; i<=ntok; i++) {
+                tok = parts[i]
+                if (tok == "") continue
+                # Strip a UTF-8 BOM clinging to a token (start of any
+                # imported file). Valid tokens start with a digit or T:.
+                while (tok != "" && substr(tok,1,1) !~ /[0-9A-Za-z]/) tok = substr(tok, 2)
+                if (tok == "") continue
                 if (tok ~ /^[A-Za-z]:/) {
                     p=substr(tok,1,1)
                     if (p!="T" && p!="t") { print "[-] unsupported protocol-prefixed port token: " tok > "/dev/stderr"; bad=1; continue }
@@ -120,7 +132,7 @@ ports_spec_from_sources() { # sources: @<file> or literal spec -> normalized -p 
                 else if (tok ~ /^[0-9]+-[0-9]+$/) { split(tok,a,"-"); lo=a[1]+0; hi=a[2]+0 }
                 else { print "[-] invalid port token: " tok > "/dev/stderr"; bad=1; continue }
                 if (lo<1 || hi>65535 || lo>hi) { print "[-] port out of range: " tok > "/dev/stderr"; bad=1; continue }
-                for (n=lo; n<=hi; n++) print n
+                for (pnum=lo; pnum<=hi; pnum++) print pnum
             }
         }
         END { if (bad) exit 1 }

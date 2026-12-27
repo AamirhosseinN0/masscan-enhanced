@@ -187,6 +187,42 @@ run_cli "$WORK/logH.txt" 1000 caseHout 127.0.0.1 \
     --ports-file=scripts/masscan_ports_tcp_part2.txt
 assert_ports "H-cli-ports-file-equals-form" "$EXP_PART2" "--ports-file"
 
+# --- Case I: CRLF line endings (Windows-made files on a Linux VPS) ----------
+# Regression: a trailing CR glued to the last port token ("2411\r") used to
+# fail as "invalid port token" under Linux awk, even though Git-Bash awk
+# (text-mode read) hides it. The token must come through clean.
+printf '8080,8443\r\n443\r\n' > "$CASE/scripts/crlf_ports.txt"
+reset_case
+run_cli "$WORK/logI.txt" 1000 caseIout 127.0.0.1 \
+    --ports-file scripts/crlf_ports.txt
+assert_ports "I-crlf-ports-file" "443 8080 8443" "--ports-file"
+
+# --- Case J: UTF-8 BOM at file start ---------------------------------------
+printf '\357\273\2779090,9091\n' > "$CASE/scripts/bom_ports.txt"
+reset_case
+run_cli "$WORK/logJ.txt" 1000 caseJout 127.0.0.1 \
+    --ports-file scripts/bom_ports.txt
+assert_ports "J-bom-ports-file" "9090 9091" "--ports-file"
+
+# --- Case K: long single line starting with small ports ---------------------
+# Regression: the range-expansion loop variable must not collide with the
+# split-token count; with a collision, a line like "3,2,1,7000,..." was
+# silently truncated after the first few tokens on real-file-sized lines.
+printf '3,2,1,7000,7001,7002,7003,7004,7005,7006,7007,7008,7009,7010\n' \
+    > "$CASE/scripts/longline_ports.txt"
+reset_case
+run_cli "$WORK/logK.txt" 1000 caseKout 127.0.0.1 \
+    --ports-file scripts/longline_ports.txt
+assert_ports "K-longline-small-first" "1 2 3 7000 7001 7002 7003 7004 7005 7006 7007 7008 7009 7010" "--ports-file"
+
+# --- Case L: BOM at the start of the SECOND imported file -------------------
+printf '\357\273\2779090\n' > "$CASE/scripts/bom2_ports.txt"
+reset_case
+run_cli "$WORK/logL.txt" 1000 caseLout 127.0.0.1 \
+    --ports-file scripts/masscan_ports_tcp_part2.txt \
+    --ports-file scripts/bom2_ports.txt
+assert_ports "L-bom-second-file" "23 443 8000 8001 8002 9000 9090" "--ports-file"
+
 # --- Case F: missing ports file must fail loudly, not silently scan --------
 reset_case
 if run_cli "$WORK/logF.txt" 1000 caseFout 127.0.0.1 \
