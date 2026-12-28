@@ -27,6 +27,7 @@
 #include "main-globals.h"       /* all the global variables in the program */
 #include "main-readrange.h"
 #include "crypto-siphash24.h"   /* hash function, for hash tables */
+#include "util-mix.h"           /* fast non-security source-selection mix */
 #include "crypto-blackrock.h"   /* the BlackRock shuffling func */
 #include "crypto-lcg.h"         /* the LCG randomization func */
 #include "crypto-base64.h"      /* base64 encode/decode */
@@ -384,10 +385,11 @@ infinite:
                  *  Figure out the source IP/port, and the SYN cookie
                  */
                 if (src.ipv4_mask != 0 || src.port_mask != 0) {
-                    uint64_t ck = syn_cookie_ipv4((unsigned)(i+repeats),
-                                            (unsigned)((i+repeats)>>32),
-                                            (unsigned)xXx, (unsigned)(xXx>>32),
-                                            entropy);
+                    /* Source selection is not security-sensitive: use a
+                     * cheap mixer instead of the SipHash used for the real
+                     * SYN-cookie below. The mask/range logic is unchanged,
+                     * so the chosen port always stays in the shard block. */
+                    uint64_t ck = selection_mix64(i + repeats, xXx, entropy);
                     port_me = src.port + (ck & src.port_mask);
                     ip_me = src.ipv4 + ((ck>>16) & src.ipv4_mask);
                 } else {

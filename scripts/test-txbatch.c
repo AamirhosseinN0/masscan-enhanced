@@ -553,6 +553,166 @@ test_zero_length_and_empty_flush(void)
 }
 
 static void
+test_direct_slot_fill_and_commit(void)
+{
+    struct Mock m;
+    struct txbatch *b;
+    unsigned char *slot;
+    unsigned capacity = 0;
+    static const char *const expected[] = { "direct-one", "direct-two" };
+
+    mock_reset(&m);
+    b = make_batch(&m, 4, 16);
+    CHECK(b != NULL, "create failed");
+    if (b == NULL)
+        return;
+
+    slot = txbatch_reserve(b, &capacity);
+    CHECK(slot != NULL, "reserve first slot");
+    CHECK(capacity == 16, "reserve reports slot capacity");
+    CHECK(txbatch_pending(b) == 0, "reserved slot not published");
+    CHECK(m.send_calls == 0, "no send while filling slot");
+    if (slot != NULL)
+        memcpy(slot, "direct-one", 10);
+
+    /* A second reservation or a normal enqueue must not disturb the slot
+     * being filled by the single producer. */
+    CHECK(txbatch_reserve(b, &capacity) == NULL,
+          "second reservation rejected while outstanding");
+    CHECK(txbatch_enqueue(b, (const unsigned char *)"x", 1, 0) == 0,
+          "enqueue rejected while reservation outstanding");
+    CHECK(txbatch_pending(b) == 0, "rejected enqueue queued nothing");
+
+    CHECK(txbatch_commit(b, 10, 0) == 1, "commit first direct slot");
+    CHECK(txbatch_pending(b) == 1, "committed packet pending");
+    CHECK(m.send_calls == 0, "commit without flush does not send");
+
+    slot = txbatch_reserve(b, &capacity);
+    CHECK(slot != NULL && capacity == 16, "reserve second slot");
+    if (slot != NULL)
+        memcpy(slot, "direct-two", 10);
+    CHECK(txbatch_commit(b, 10, 0) == 1, "commit second direct slot");
+    CHECK(txbatch_flush(b) == 1, "flush both direct packets");
+    CHECK(m.send_calls == 1 && m.call_counts[0] == 2,
+          "both direct packets in one batch");
+    check_sequence("direct slot fill", m.sent, m.nsent, expected, 2);
+    CHECK(m.nfallback == 0 && m.nevents == 0,
+          "direct slot success has no fallback");
+    txbatch_destroy(b);
+}
+
+static void
+test_direct_slot_invalid_and_cancel(void)
+{
+    struct Mock m;
+    struct txbatch *b;
+    static const char *const expected[] = { "after" };
+    unsigned char *slot;
+    unsigned capacity = 0;
+
+    mock_reset(&m);
+    b = make_batch(&m, 4, 16);
+    CHECK(b != NULL, "create failed");
+    if (b == NULL)
+        return;
+
+    slot = txbatch_reserve(b, &capacity);
+    CHECK(slot != NULL, "reserve for zero-length commit");
+    CHECK(txbatch_commit(b, 0, 0) == 0,
+          "zero-length commit refused");
+    CHECK(txbatch_pending(b) == 0 && m.send_calls == 0,
+          "zero-length commit published nothing");
+    CHECK(txbatch_commit(b, 5, 0) == 0,
+          "commit without reservation refused");
+
+    slot = txbatch_reserve(b, &capacity);
+    CHECK(slot != NULL, "reserve for oversize commit");
+    CHECK(txbatch_commit(b, capacity + 1u, 1) == 0,
+          "oversize commit refused");
+    CHECK(txbatch_pending(b) == 0 && m.send_calls == 0,
+          "oversize commit sent nothing");
+
+    slot = txbatch_reserve(b, &capacity);
+    CHECK(slot != NULL, "reserve for cancel");
+    if (slot != NULL)
+        memcpy(slot, "cancelled", 9);
+    txbatch_cancel(b);
+    CHECK(txbatch_pending(b) == 0 && m.send_calls == 0,
+          "cancel leaves no queued packet");
+    CHECK(txbatch_commit(b, 9, 1) == 0,
+          "commit after cancel refused");
+
+    slot = txbatch_reserve(b, &capacity);
+    CHECK(slot != NULL, "reserve after cancel");
+    if (slot != NULL)
+        memcpy(slot, "after", 5);
+    CHECK(txbatch_commit(b, 5, 1) == 1, "commit with flush");
+    CHECK(m.send_calls == 1 && m.call_counts[0] == 1,
+          "flush commit sent one packet");
+    check_sequence("after cancel", m.sent, m.nsent, expected, 1);
+    txbatch_destroy(b);
+}
+
+static void
+test_direct_slot_auto_flush_and_failure_recovery(void)
+{
+    struct Mock m;
+    struct txbatch *b;
+    static const char *const first_expected[] = { "one", "two" };
+    static const char *const fallback_expected[] = { "direct" };
+    static const char *const recovery_expected[] = { "one", "two", "recovered" };
+    unsigned char *slot;
+    unsigned capacity = 0;
+
+    mock_reset(&m);
+    b = make_batch(&m, 2, 16);
+    CHECK(b != NULL, "create failed");
+    if (b == NULL)
+        return;
+
+    slot = txbatch_reserve(b, &capacity);
+    CHECK(slot != NULL, "reserve one");
+    if (slot != NULL)
+        memcpy(slot, "one", 3);
+    CHECK(txbatch_commit(b, 3, 0) == 1, "commit one");
+    slot = txbatch_reserve(b, &capacity);
+    CHECK(slot != NULL, "reserve two");
+    if (slot != NULL)
+        memcpy(slot, "two", 3);
+    CHECK(txbatch_commit(b, 3, 0) == 1, "commit two auto-flushes full batch");
+    CHECK(m.send_calls == 1 && m.call_counts[0] == 2,
+          "full direct batch flushed automatically");
+    check_sequence("direct auto flush", m.sent, m.nsent,
+                   first_expected, 2);
+
+    /* A direct commit that fails follows the same ordered fallback and
+     * remains usable until the consecutive-failure limit is reached. */
+    m.steps[m.step].ret = -1;
+    m.steps[m.step].err = EIO;
+    m.nsteps = m.step + 1;
+    slot = txbatch_reserve(b, &capacity);
+    CHECK(slot != NULL, "reserve failing direct packet");
+    if (slot != NULL)
+        memcpy(slot, "direct", 6);
+    CHECK(txbatch_commit(b, 6, 1) == 1,
+          "failed direct commit is handled via fallback");
+    check_sequence("direct failure fallback", m.fallback, m.nfallback,
+                   fallback_expected, 1);
+    CHECK(!txbatch_is_disabled(b), "one direct failure leaves batch enabled");
+    CHECK(txbatch_pending(b) == 0, "failed direct batch emptied");
+
+    slot = txbatch_reserve(b, &capacity);
+    CHECK(slot != NULL, "reserve after one direct failure");
+    if (slot != NULL)
+        memcpy(slot, "recovered", 9);
+    CHECK(txbatch_commit(b, 9, 1) == 1, "commit recovery packet");
+    check_sequence("direct failure recovery", m.sent, m.nsent,
+                   recovery_expected, 3);
+    CHECK(m.nfallback == 1, "only the failed packet fell back");
+    txbatch_destroy(b);
+}
+
+static void
 test_production_batch_size_full_and_flush(void)
 {
     struct Mock m;
@@ -618,6 +778,9 @@ main(void)
     test_oversize_flushes_pending_before_caller_fallback();
     test_oversize_after_failed_pending_flush_keeps_order();
     test_zero_length_and_empty_flush();
+    test_direct_slot_fill_and_commit();
+    test_direct_slot_invalid_and_cancel();
+    test_direct_slot_auto_flush_and_failure_recovery();
     test_production_batch_size_full_and_flush();
     test_invalid_create_and_null_helpers();
 

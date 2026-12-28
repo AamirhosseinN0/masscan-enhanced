@@ -23,6 +23,31 @@ struct txbatch_packet {
 
 struct txbatch;
 
+/* Direct-slot API:
+ *
+ * A producer that has to build a packet in memory can build it straight
+ * into a free batch slot instead of allocating its own temporary buffer
+ * and copying it through txbatch_enqueue(). Single-producer only: while a
+ * reservation is outstanding, no other reserve/commit/cancel/enqueue/flush
+ * call may be made on the batch.
+ *
+ * txbatch_reserve() returns a writable slot (and its capacity), making room
+ * first if the batch is full. It returns NULL if the batch is disabled or
+ * already has an outstanding reservation.
+ *
+ * txbatch_commit() publishes length bytes written into the reserved slot.
+ * length must be 1..capacity; an invalid length cancels the reservation and
+ * returns 0 (the caller must handle the packet through its own path, after
+ * flushing queued packets first if order matters). Otherwise the packet is
+ * queued or flushed according to flush, and 1 is returned.
+ *
+ * txbatch_cancel() drops an unpublished reservation without changing any
+ * already queued packets.
+ */
+unsigned char *txbatch_reserve(struct txbatch *batch, unsigned *capacity);
+int txbatch_commit(struct txbatch *batch, unsigned length, unsigned flush);
+void txbatch_cancel(struct txbatch *batch);
+
 /*
  * Send one ordered batch. Return the number of leading packets accepted
  * (0..count), or a negative value on error with *error set to an errno.

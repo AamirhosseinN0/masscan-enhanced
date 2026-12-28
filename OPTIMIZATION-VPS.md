@@ -5,9 +5,14 @@ KVM/QEMU `virtio_net` NIC. Stock masscan wastes most of this machine:
 it runs exactly **2 threads** (1 TX + 1 RX) regardless of core count,
 sends every packet with a `sendto()` syscall via libpcap, captures with
 a ~2 MiB buffer at 64 KiB snaplen, and was built `-O2` generic with
-per-packet `assert()` calls. All changes below are semantics-preserving:
-same probes, same SYN cookies, same BlackRock permutation — output must
-be identical at equal zero-drop rates (verify with the golden test).
+per-packet `assert()` calls. All changes below preserve scan semantics:
+same probe wire format, target coverage, SYN-cookie verification formula,
+and BlackRock permutation — output must match at equal zero-drop rates
+(verify with the golden test). Since 5.4, only the non-security choice of
+source IP/port within the configured range uses a different mixer, so the
+selected source port (and therefore the cookie value for a given probe)
+can differ from stock; it always stays inside the configured range/shard
+block. Fixed IPv4 probe bytes for the same inputs are unchanged.
 
 ## One-command setup (recommended)
 
@@ -28,12 +33,16 @@ run your scans. Already inside a clone: `bash scripts/setup-vps.sh`.
 |---|---|
 | `Makefile` | Linux: `-O3 -march=native -mtune=native -DNDEBUG -flto` (was `-O2` generic, asserts on) |
 | `src/rawsock.c` + `src/stub-pcap.[ch]` | Snaplen 65536 → 2048 (RX drops >1514 B anyway); `pcap_set_buffer_size(128 MiB)` before activate (non-fatal if refused); **AF_PACKET `sendmmsg()` TX batching is the default Linux transmit path** (256 packets per syscall on the normal kernel send path; partial sends are retried and unsent packets fall back to libpcap). The **AF_PACKET TX ring** (TPACKET_V2, 16384×2048 B frames, `PACKET_QDISC_BYPASS`) remains available by opting in with `MASSCAN_TXRING=1`; if it is disabled, unavailable or fails, transmit uses the sendmmsg batch, then libpcap. `MASSCAN_NO_TXBATCH=1` disables batching and `MASSCAN_NO_TXRING=1` skips the ring. The `--bpf` filter is compiled and installed with libpcap (`pcap_compile`/`pcap_setfilter`); if filter setup fails, capture continues unfiltered rather than dropping an entire scan. |
-| `src/txbatch.[ch]` | Platform-neutral bounded TX batch: 256 x 2048-byte slots, copies each packet, flushes on explicit flush or full batch, retries partial `sendmmsg()` suffixes, sends only the unsent packets through libpcap, and disables batching after 3 consecutive failed batches. Unit-tested without raw sockets. |
+| `src/txbatch.[ch]` | Platform-neutral bounded TX batch: 256 x 2048-byte slots, copies each packet, flushes on explicit flush or full batch, retries partial `sendmmsg()` suffixes, sends only the unsent packets through libpcap, and disables batching after 3 consecutive failed batches. Also provides a single-producer reserve/commit/cancel direct-slot API so builders can fill the slot in place; the original enqueue API remains. Unit-tested without raw sockets. |
+| `src/rawsock.c` + `src/txbatch.[ch]` (5.4) | On Linux, `rawsock_send_probe_ipv4/ipv6` build the probe directly in a reserved sendmmsg batch slot when the batch is the active TX path, removing the temporary stack frame and enqueue copy. If a slot is unavailable, a length is invalid, or the batch is disabled, the normal stack frame + send path handles that packet. `--packet-trace` still emits the same trace. |
+| `src/templ-pkt.c` (5.4) | IPv4 header checksum is finished incrementally from the template's partial header sum (including IPv4 options and UDP length fixup) instead of re-summing the whole header per packet. IP ID, addresses, lengths, ports, sequence numbers and TCP/UDP/SCTP/ICMP checksums use safe wider big-endian stores. Checksum math and all packet bytes are unchanged. |
+| `src/main.c` + `src/util-mix.h` (5.4) | Only the non-security source-IP/source-port selection hash inside the configured range uses a fast SplitMix64-style mixer. Mask/range and shard-block logic are unchanged. Actual SYN cookies are still SipHash; retries, random walk and BlackRock are untouched. |
 | `src/main.c` | TCP replies are checked against this shard's source-port range before the SYN-cookie SipHash is calculated. Non-TCP handlers keep their original order. The probe flush flag is now `batch_size == 1` (IPv4 and IPv6), so the last probe of each throttle batch is actually flushed; previously `!batch_size` was always false inside the loop. |
 | `src/pixie-threads.c` + `src/main.c` | CPU affinity actually enabled (was stubbed out; old code also pinned to `processor+1`, invalid on 4 cores). TX → even CPU, RX → odd CPU, taken modulo the process cpuset so `taskset` sharding works |
 | `src/output.c` | No `fflush(stdout)` per found port unless stdout is a real tty |
 
-New: `scripts/build-vps.sh`, `scripts/vps-tune.sh`, `scripts/run-sharded.sh`.
+New: `scripts/build-vps.sh`, `scripts/vps-tune.sh`, `scripts/run-sharded.sh`,
+`scripts/test-txopt.sh` (with `scripts/test-txopt.c`).
 
 Linux TX defaults to **AF_PACKET `sendmmsg()` batch -> libpcap**; the TX
 ring is not opened unless requested. `MASSCAN_TXRING=1` opts into the
@@ -175,6 +184,37 @@ does not change SYN-cookie, probe, or output semantics. Benchmark it on
 the VPS with the golden test and zero-drop sweep; the expected gain is
 mainly syscall/TX-CPU overhead when batching is active.
 
+**5.4 — cheaper per-packet TX CPU work.** When sendmmsg is the active TX
+path, the probe is now written straight into the reserved batch slot (no
+`px[2048]` stack buffer and no enqueue memcpy). The IPv4 header checksum
+is finished from the template's precomputed partial sum rather than
+looping over the header for every packet, and field/checksum writes use
+wide big-endian stores. On the TX hot loop, the source IP/port selector
+inside `--adapter-port`/source-ip masks uses a fast non-cryptographic
+SplitMix64-style mixer instead of SipHash; **actual SYN cookies still use
+the unchanged SipHash formula**, retries are unchanged, and the chosen
+port stays inside the shard block. Consequently a given probe may get a
+different source port/cookie value than before, while fixed probe bytes
+and scan output stay identical.
+
+Tests for 5.4: `bash scripts/test-txopt.sh` checks a golden digest of
+probe bytes from the pre-5.4 generator (TCP/UDP/SCTP/ICMP, TCP options,
+TTL, VLAN, raw-IP, target/source grids), mixer vectors/bit sensitivity,
+port-block containment, and fixed unchanged SYN-cookie SipHash vectors.
+`bin/masscan --selftest` runs 50,000 randomized IPv4 checksum cases
+(header lengths 20–60 bytes) comparing incremental and full checksums.
+`bash scripts/test-txbatch.sh` covers direct-slot reservation,
+commit/cancel, auto-flush, invalid length, and send-failure fallback.
+
+Component microbenchmarks on WSL x86_64 (gcc `-O3 -march=native -DNDEBUG
+-flto`, CPU time, best of 7 rounds × 5M iterations) show probe build
+including the old copy at **9.63–9.72 ns → 4.68–4.70 ns/packet (~2.06×
+faster)**, and source selection at **8.93–8.97 ns → 0.61 ns (~14.6×
+faster)**. The real SipHash call stayed at ~8.9–9.0 ns. These are
+component microbenchmarks, not an end-to-end scan rate: overall TX CPU
+gain will be smaller because throttling, loop bookkeeping, batching and
+kernel/syscall work remain. Measure full scan throughput on the VPS.
+
 Long port lists (thousands of ports) truncate when typed/pasted at the
 prompt — import them from a file instead. Four files ship in `scripts/`:
 `masscan_ports_tcp_part1.txt`, `masscan_ports_tcp_part2.txt`,
@@ -196,7 +236,10 @@ becomes a ~7 KB `-p` spec. Regression test:
 the second covers CPU detection, shard plan, ports, shared seed, and
 per-shard/custom/unfiltered BPF selection). `bash scripts/test-txbatch.sh`
 compiles and runs the portable C unit tests for TX batching, partial
-sends, ordered fallback, and automatic disable (no raw sockets).
+sends, ordered fallback, direct-slot ownership/fallback, and automatic
+disable (no raw sockets). `bash scripts/test-txopt.sh` builds and runs
+the probe-byte golden test, mixer tests, and unchanged SYN-cookie SipHash
+vectors against the current tree.
 
 `run-sharded.sh` detects the usable CPU count, starts one shard per
 CPU pair (8 vCPUs -> 4 shards pinned to CPUs 0-1, 2-3, 4-5, 6-7), splits
@@ -218,6 +261,7 @@ Scan time estimate: `time = addresses × ports × (retries+1) / rate + wait`.
 | + sharding (one process per CPU pair; 4 threads on 4 vCPU, 8 threads on 8 vCPU) | ~1.8–2.2× cumulative on 4 vCPU |
 | + AF_PACKET TX ring (opt-in with `MASSCAN_TXRING=1`) | up to ~3× cumulative when CPU-bound |
 | + AF_PACKET sendmmsg TX batch (default Linux Ethernet TX path) | medium to large TX syscall/CPU savings; measure on the VPS |
+| + 5.4 cheaper per-packet TX (component microbenchmark only) | probe build ~2.06× faster, source selection ~14.6× faster; overall scan gain is smaller, measure on the VPS |
 | If provider polices pps first | ~1.0–1.2× — nothing to gain, keep the accuracy anyway |
 
 Ceiling reminder: 60-byte probes ≈ 84 B on the wire incl. preamble/FCS,
@@ -229,7 +273,10 @@ so 500k pps ≈ 336 Mbps, 1M pps ≈ 672 Mbps.
   weakens randomization and can burst traffic into one subnet —
   practical accuracy loss on lossy paths.
 - **SipHash-24 SYN cookie stays.** Cheapening it lets spoofed
-  SYNACK/RST traffic inject false results.
+  SYNACK/RST traffic inject false results. Only the non-security source
+  IP/port selection within the configured range uses the cheap mixer in
+  5.4; every actual cookie is still calculated and verified with the
+  unchanged SipHash formula.
 - **No PF_RING DNA / DPDK.** Both need a supported physical NIC/driver;
   virtio-net vNICs cannot use them.
 - **No AF_PACKET RX ring / multi-RX workers.** RX still goes through

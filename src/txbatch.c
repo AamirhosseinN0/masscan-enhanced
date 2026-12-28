@@ -16,6 +16,8 @@ struct txbatch {
     unsigned slot_size;
     unsigned count;
     unsigned failures;
+    unsigned reserved;      /* a direct slot is being filled by the caller */
+    unsigned reserved_slot;
     int disabled;
 
     unsigned char *storage;
@@ -160,7 +162,7 @@ txbatch_enqueue(
     unsigned slot;
     unsigned char *destination;
 
-    if (batch == NULL || batch->disabled)
+    if (batch == NULL || batch->disabled || batch->reserved)
         return 0;
 
     /* The transport slot cannot hold this packet. Flush everything queued
@@ -197,13 +199,71 @@ txbatch_flush(struct txbatch *batch)
 {
     if (batch == NULL)
         return 1;
-    if (batch->disabled)
+    if (batch->disabled || batch->reserved)
         return 0;
     if (batch->count == 0)
         return 1;
 
     txbatch_flush_internal(batch);
     return batch->failures == 0;
+}
+
+unsigned char *
+txbatch_reserve(struct txbatch *batch, unsigned *capacity)
+{
+    if (batch == NULL || batch->disabled || batch->reserved)
+        return NULL;
+
+    /* Make room first. A failed flush below the disable threshold leaves
+     * the batch empty and usable, with its unsent packets already handled
+     * by the fallback callback. */
+    if (batch->count >= batch->max_packets) {
+        txbatch_flush_internal(batch);
+        if (batch->disabled)
+            return NULL;
+    }
+
+    batch->reserved = 1;
+    batch->reserved_slot = batch->count;
+    if (capacity != NULL)
+        *capacity = batch->slot_size;
+    return batch->storage
+           + (size_t)batch->reserved_slot * (size_t)batch->slot_size;
+}
+
+int
+txbatch_commit(struct txbatch *batch, unsigned length, unsigned flush)
+{
+    unsigned slot;
+
+    if (batch == NULL || !batch->reserved)
+        return 0;
+
+    slot = batch->reserved_slot;
+    batch->reserved = 0;
+
+    if (length == 0 || length > batch->slot_size) {
+        /* Nothing was published. The caller still owns this packet and
+         * must send it through its own path, preserving order. */
+        return 0;
+    }
+
+    batch->packets[slot].data = batch->storage
+                                + (size_t)slot * (size_t)batch->slot_size;
+    batch->packets[slot].length = length;
+    batch->count++;
+
+    if (flush || batch->count >= batch->max_packets)
+        txbatch_flush_internal(batch);
+
+    return 1;
+}
+
+void
+txbatch_cancel(struct txbatch *batch)
+{
+    if (batch != NULL)
+        batch->reserved = 0;
 }
 
 unsigned

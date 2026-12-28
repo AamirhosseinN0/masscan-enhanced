@@ -515,6 +515,43 @@ rawsock_txbatch_flush_pending(struct Adapter *adapter)
     if (txbatch_is_disabled(adapter->tx_batch))
         rawsock_txbatch_close(adapter);
 }
+
+/* Probe builders can write the finished frame straight into a batch slot.
+ * This removes their temporary stack buffer and the enqueue memcpy. It is
+ * used only when the batch is the active transmit path; every other path
+ * (TX ring, libpcap, PF_RING, Windows sendq, offline) keeps the existing
+ * temporary-buffer flow. If reserving flushes a full batch that then gets
+ * disabled, close the batch now so the caller's normal fallback path sees
+ * the same state as rawsock_txbatch_send(). */
+static unsigned char *
+rawsock_txbatch_direct_begin(struct Adapter *adapter, unsigned *capacity)
+{
+    unsigned char *slot;
+
+    if (adapter == NULL || adapter->tx_batch == NULL)
+        return NULL;
+    if (adapter->tx_ring != NULL)
+        return NULL;
+    if (adapter->ring != NULL || adapter->sendq != NULL)
+        return NULL;
+
+    slot = txbatch_reserve(adapter->tx_batch, capacity);
+    if (slot == NULL && txbatch_is_disabled(adapter->tx_batch))
+        rawsock_txbatch_close(adapter);
+    return slot;
+}
+
+static int
+rawsock_txbatch_direct_commit(
+    struct Adapter *adapter, unsigned length, unsigned flush)
+{
+    int handled;
+
+    handled = txbatch_commit(adapter->tx_batch, length, flush);
+    if (txbatch_is_disabled(adapter->tx_batch))
+        rawsock_txbatch_close(adapter);
+    return handled;
+}
 #endif /* __linux__ */
 
 /***************************************************************************
@@ -973,7 +1010,33 @@ rawsock_send_probe_ipv4(
     struct TemplateSet *tmplset)
 {
     unsigned char px[2048];
+    unsigned capacity = 0;
+    unsigned char *slot;
     size_t packet_length;
+
+#if defined(__linux__)
+    /* Hot path: build the frame directly in the sendmmsg batch slot. */
+    slot = rawsock_txbatch_direct_begin(adapter, &capacity);
+    if (slot != NULL) {
+        template_set_target_ipv4(tmplset, ip_them, port_them, ip_me, port_me,
+            seqno, slot, capacity, &packet_length);
+        if (packet_length > 0 && packet_length <= capacity) {
+            if (adapter->is_packet_trace)
+                packet_trace(stdout, adapter->pt_start,
+                             slot, (unsigned)packet_length, 1);
+            if (rawsock_txbatch_direct_commit(
+                    adapter, (unsigned)packet_length, flush))
+                return;
+        } else {
+            txbatch_cancel(adapter->tx_batch);
+        }
+        /* Commit refused the length or the batch became unusable: rebuild
+         * through the ordinary path so packet-trace/fallback stay exact. */
+    }
+#else
+    (void)capacity;
+    (void)slot;
+#endif
 
     /*
      * Construct the destination packet
@@ -996,7 +1059,30 @@ rawsock_send_probe_ipv6(
     struct TemplateSet *tmplset)
 {
     unsigned char px[2048];
+    unsigned capacity = 0;
+    unsigned char *slot;
     size_t packet_length;
+
+#if defined(__linux__)
+    slot = rawsock_txbatch_direct_begin(adapter, &capacity);
+    if (slot != NULL) {
+        template_set_target_ipv6(tmplset, ip_them, port_them, ip_me, port_me,
+            seqno, slot, capacity, &packet_length);
+        if (packet_length > 0 && packet_length <= capacity) {
+            if (adapter->is_packet_trace)
+                packet_trace(stdout, adapter->pt_start,
+                             slot, (unsigned)packet_length, 1);
+            if (rawsock_txbatch_direct_commit(
+                    adapter, (unsigned)packet_length, flush))
+                return;
+        } else {
+            txbatch_cancel(adapter->tx_batch);
+        }
+    }
+#else
+    (void)capacity;
+    (void)slot;
+#endif
 
     /*
      * Construct the destination packet

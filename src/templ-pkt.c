@@ -177,6 +177,61 @@ static unsigned char default_arp_template[] =
 
 
 /***************************************************************************
+ * Wide big-endian field stores. Use memcpy so unaligned offsets stay legal;
+ * -O3 turns these into single 16/32-bit stores on little-endian targets.
+ * Other targets keep the portable byte-store fallback.
+ ***************************************************************************/
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) \
+    && defined(__ORDER_LITTLE_ENDIAN__) \
+    && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define TEMPLATE_WIDE_BE_STORES 1
+#else
+#define TEMPLATE_WIDE_BE_STORES 0
+#endif
+
+static void
+store_be16(unsigned char *px, unsigned value)
+{
+#if TEMPLATE_WIDE_BE_STORES
+    uint16_t u = (uint16_t)value;
+    uint16_t v = (uint16_t)((u >> 8) | (u << 8));
+#if defined(__GNUC__) || defined(__clang__)
+    /* Builtin avoids _FORTIFY_SOURCE turning this fixed 2-byte store into
+     * an out-of-line __memcpy_chk call when the destination offset is not
+     * provably in bounds at compile time (notably after LTO inlining). */
+    __builtin_memcpy(px, &v, sizeof(v));
+#else
+    memcpy(px, &v, sizeof(v));
+#endif
+#else
+    px[0] = (unsigned char)(value >> 8);
+    px[1] = (unsigned char)(value >> 0);
+#endif
+}
+
+static void
+store_be32(unsigned char *px, unsigned value)
+{
+#if TEMPLATE_WIDE_BE_STORES
+    uint32_t u = (uint32_t)value;
+    uint32_t v = (u << 24)
+                 | ((u & 0x0000FF00u) << 8)
+                 | ((u & 0x00FF0000u) >> 8)
+                 | (u >> 24);
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_memcpy(px, &v, sizeof(v));
+#else
+    memcpy(px, &v, sizeof(v));
+#endif
+#else
+    px[0] = (unsigned char)(value >> 24);
+    px[1] = (unsigned char)(value >> 16);
+    px[2] = (unsigned char)(value >> 8);
+    px[3] = (unsigned char)(value >> 0);
+#endif
+}
+
+/***************************************************************************
  * Checksum the IP header. This is a "partial" checksum, so we
  * don't reverse the bits ~.
  ***************************************************************************/
@@ -203,6 +258,38 @@ ip_header_checksum(const unsigned char *px, unsigned offset, unsigned max_offset
     xsum = (xsum & 0xFFFF) + (xsum >> 16);
 
     return xsum;
+}
+
+/***************************************************************************
+ * Finish the IPv4 header checksum from the template's partial checksum.
+ *
+ * The partial checksum was calculated with IP ID, header checksum and both
+ * addresses zero. Only the total length changes from the value that partial
+ * checksum covered (template payload fixups can change it); replace that
+ * word, add the now-populated fields, fold, and complement. This is the same
+ * arithmetic as the old full-header loop, without walking the header and
+ * its options for every probe. Returns the final on-wire checksum.
+ ***************************************************************************/
+static unsigned
+ipv4_header_checksum_finish(
+    unsigned partial,
+    unsigned old_total_length, unsigned new_total_length,
+    unsigned ip_id, unsigned ip_me, unsigned ip_them)
+{
+    uint64_t xsum;
+
+    xsum = (uint64_t)partial;
+    /* One's-complement replacement: (~old) adds the additive inverse. */
+    xsum += (~old_total_length) & 0xFFFFu;
+    xsum += new_total_length & 0xFFFFu;
+    xsum += ip_id & 0xFFFFu;
+    xsum += (uint64_t)ip_me;
+    xsum += (uint64_t)ip_them;
+
+    xsum = (xsum >> 16) + (xsum & 0xFFFF);
+    xsum = (xsum >> 16) + (xsum & 0xFFFF);
+    xsum = (xsum >> 16) + (xsum & 0xFFFF);
+    return (~(unsigned)xsum) & 0xFFFFu;
 }
 
 /***************************************************************************
@@ -917,14 +1004,8 @@ template_set_target_ipv4(
             *r_length = tmpl->ipv4.length;
         memcpy(px, tmpl->ipv4.packet, *r_length);
         px = px + tmpl->ipv4.offset_ip;
-        px[14] = (unsigned char)((ip_me >> 24) & 0xFF);
-        px[15] = (unsigned char)((ip_me >> 16) & 0xFF);
-        px[16] = (unsigned char)((ip_me >>  8) & 0xFF);
-        px[17] = (unsigned char)((ip_me >>  0) & 0xFF);
-        px[24] = (unsigned char)((ip_them >> 24) & 0xFF);
-        px[25] = (unsigned char)((ip_them >> 16) & 0xFF);
-        px[26] = (unsigned char)((ip_them >>  8) & 0xFF);
-        px[27] = (unsigned char)((ip_them >>  0) & 0xFF);
+        store_be32(px + 14, ip_me);
+        store_be32(px + 24, ip_them);
         return;
     } else if (port_them == Templ_VulnCheck) {
         tmpl = &tmplset->pkts[Proto_VulnCheck];
@@ -962,33 +1043,25 @@ template_set_target_ipv4(
 */
 
     /*
-     * Fill in the empty fields in the IP header and then re-calculate
-     * the checksum.
+     * Fill in the empty fields in the IP header and finish the checksum
+     * from the template's partial sum (also covers IPv4 header options).
      */
     {
+        unsigned old_total_length = (unsigned)(px[offset_ip+2] << 8)
+                                    | px[offset_ip+3];
         unsigned total_length = tmpl->ipv4.length - tmpl->ipv4.offset_ip;
-        px[offset_ip+2] = (unsigned char)(total_length>>8);
-        px[offset_ip+3] = (unsigned char)(total_length>>0);
+
+        store_be16(px + offset_ip + 2, total_length);
+        store_be16(px + offset_ip + 4, ip_id);
+        store_be32(px + offset_ip + 12, ip_me);
+        store_be32(px + offset_ip + 16, ip_them);
+
+        xsum2 = ipv4_header_checksum_finish(
+                    tmpl->ipv4.checksum_ip,
+                    old_total_length, total_length,
+                    ip_id, ip_me, ip_them);
+        store_be16(px + offset_ip + 10, xsum2);
     }
-    px[offset_ip+4] = (unsigned char)(ip_id >> 8);
-    px[offset_ip+5] = (unsigned char)(ip_id & 0xFF);
-    px[offset_ip+12] = (unsigned char)((ip_me >> 24) & 0xFF);
-    px[offset_ip+13] = (unsigned char)((ip_me >> 16) & 0xFF);
-    px[offset_ip+14] = (unsigned char)((ip_me >>  8) & 0xFF);
-    px[offset_ip+15] = (unsigned char)((ip_me >>  0) & 0xFF);
-    px[offset_ip+16] = (unsigned char)((ip_them >> 24) & 0xFF);
-    px[offset_ip+17] = (unsigned char)((ip_them >> 16) & 0xFF);
-    px[offset_ip+18] = (unsigned char)((ip_them >>  8) & 0xFF);
-    px[offset_ip+19] = (unsigned char)((ip_them >>  0) & 0xFF);
-
-
-    px[offset_ip+10] = (unsigned char)(0);
-    px[offset_ip+11] = (unsigned char)(0);
-
-    xsum2 = (unsigned)~ip_header_checksum(px, offset_ip, tmpl->ipv4.length);
-
-    px[offset_ip+10] = (unsigned char)(xsum2 >> 8);
-    px[offset_ip+11] = (unsigned char)(xsum2 & 0xFF);
 
 
     /*
@@ -997,14 +1070,9 @@ template_set_target_ipv4(
     xsum = 0;
     switch (tmpl->proto) {
     case Proto_TCP:
-        px[offset_tcp+ 0] = (unsigned char)(port_me >> 8);
-        px[offset_tcp+ 1] = (unsigned char)(port_me & 0xFF);
-        px[offset_tcp+ 2] = (unsigned char)(port_them >> 8);
-        px[offset_tcp+ 3] = (unsigned char)(port_them & 0xFF);
-        px[offset_tcp+ 4] = (unsigned char)(seqno >> 24);
-        px[offset_tcp+ 5] = (unsigned char)(seqno >> 16);
-        px[offset_tcp+ 6] = (unsigned char)(seqno >>  8);
-        px[offset_tcp+ 7] = (unsigned char)(seqno >>  0);
+        store_be16(px + offset_tcp + 0, port_me);
+        store_be16(px + offset_tcp + 2, port_them);
+        store_be32(px + offset_tcp + 4, seqno);
 
         xsum += (uint64_t)tmpl->ipv4.checksum_tcp
                 + (uint64_t)ip_me
@@ -1017,66 +1085,40 @@ template_set_target_ipv4(
         xsum = (xsum >> 16) + (xsum & 0xFFFF);
         xsum = ~xsum;
 
-        px[offset_tcp+16] = (unsigned char)(xsum >>  8);
-        px[offset_tcp+17] = (unsigned char)(xsum >>  0);
+        store_be16(px + offset_tcp + 16, (unsigned)xsum);
         break;
     case Proto_UDP:
-        px[offset_tcp+ 0] = (unsigned char)(port_me >> 8);
-        px[offset_tcp+ 1] = (unsigned char)(port_me & 0xFF);
-        px[offset_tcp+ 2] = (unsigned char)(port_them >> 8);
-        px[offset_tcp+ 3] = (unsigned char)(port_them & 0xFF);
-        px[offset_tcp+ 4] = (unsigned char)((tmpl->ipv4.length - tmpl->ipv4.offset_app + 8)>>8);
-        px[offset_tcp+ 5] = (unsigned char)((tmpl->ipv4.length - tmpl->ipv4.offset_app + 8)&0xFF);
-
-        px[offset_tcp+6] = (unsigned char)(0);
-        px[offset_tcp+7] = (unsigned char)(0);
-        xsum = udp_checksum2(px, offset_ip, offset_tcp, tmpl->ipv4.length - offset_tcp);
-        /*xsum += (uint64_t)tmpl->checksum_tcp
-                + (uint64_t)ip_me
-                + (uint64_t)ip_them
-                + (uint64_t)port_me
-                + (uint64_t)port_them
-                + (uint64_t)2*(tmpl->length - tmpl->offset_app);
-        xsum = (xsum >> 16) + (xsum & 0xFFFF);
-        xsum = (xsum >> 16) + (xsum & 0xFFFF);
-        xsum = (xsum >> 16) + (xsum & 0xFFFF);
-        printf("%04x\n", xsum);*/
+        store_be16(px + offset_tcp + 0, port_me);
+        store_be16(px + offset_tcp + 2, port_them);
+        store_be16(px + offset_tcp + 4,
+                   tmpl->ipv4.length - tmpl->ipv4.offset_app + 8);
+        store_be16(px + offset_tcp + 6, 0);
+        xsum = udp_checksum2(px, offset_ip, offset_tcp,
+                             tmpl->ipv4.length - offset_tcp);
         xsum = ~xsum;
-        px[offset_tcp+6] = (unsigned char)(xsum >>  8);
-        px[offset_tcp+7] = (unsigned char)(xsum >>  0);
+        store_be16(px + offset_tcp + 6, (unsigned)xsum);
         break;
     case Proto_SCTP:
-        px[offset_tcp+ 0] = (unsigned char)(port_me >> 8);
-        px[offset_tcp+ 1] = (unsigned char)(port_me & 0xFF);
-        px[offset_tcp+ 2] = (unsigned char)(port_them >> 8);
-        px[offset_tcp+ 3] = (unsigned char)(port_them & 0xFF);
+        store_be16(px + offset_tcp + 0, port_me);
+        store_be16(px + offset_tcp + 2, port_them);
+        store_be32(px + offset_tcp + 16, seqno);
 
-        px[offset_tcp+16] = (unsigned char)(seqno >> 24);
-        px[offset_tcp+17] = (unsigned char)(seqno >> 16);
-        px[offset_tcp+18] = (unsigned char)(seqno >>  8);
-        px[offset_tcp+19] = (unsigned char)(seqno >>  0);
-
-        xsum = sctp_checksum(px + offset_tcp, tmpl->ipv4.length - offset_tcp);
-        px[offset_tcp+ 8] = (unsigned char)(xsum >>  24);
-        px[offset_tcp+ 9] = (unsigned char)(xsum >>  16);
-        px[offset_tcp+10] = (unsigned char)(xsum >>   8);
-        px[offset_tcp+11] = (unsigned char)(xsum >>   0);
+        xsum = sctp_checksum(px + offset_tcp,
+                             tmpl->ipv4.length - offset_tcp);
+        store_be32(px + offset_tcp + 8, (unsigned)xsum);
         break;
     case Proto_ICMP_ping:
     case Proto_ICMP_timestamp:
-            seqno = (unsigned)syn_cookie_ipv4(ip_them, port_them, ip_me, 0, entropy);
-            px[offset_tcp+ 4] = (unsigned char)(seqno >> 24);
-            px[offset_tcp+ 5] = (unsigned char)(seqno >> 16);
-            px[offset_tcp+ 6] = (unsigned char)(seqno >>  8);
-            px[offset_tcp+ 7] = (unsigned char)(seqno >>  0);
+            seqno = (unsigned)syn_cookie_ipv4(ip_them, port_them, ip_me, 0,
+                                              entropy);
+            store_be32(px + offset_tcp + 4, seqno);
             xsum = (uint64_t)tmpl->ipv4.checksum_tcp
                     + (uint64_t)seqno;
             xsum = (xsum >> 16) + (xsum & 0xFFFF);
             xsum = (xsum >> 16) + (xsum & 0xFFFF);
             xsum = (xsum >> 16) + (xsum & 0xFFFF);
             xsum = ~xsum;
-            px[offset_tcp+2] = (unsigned char)(xsum >>  8);
-            px[offset_tcp+3] = (unsigned char)(xsum >>  0);
+            store_be16(px + offset_tcp + 2, (unsigned)xsum);
         break;
     case Proto_VulnCheck:
             tmplset->vulncheck->set_target(tmpl,
@@ -1520,6 +1562,108 @@ template_set_vlan(struct TemplateSet *tmplset, unsigned vlan)
 
 
 /***************************************************************************
+ * Randomized equivalence test: incremental header checksum finish must
+ * produce exactly the same final checksum as walking the whole header,
+ * including options, for arbitrary IDs, addresses and length changes.
+ ***************************************************************************/
+static int
+ipv4_checksum_update_selftest(void)
+{
+    unsigned char header[60];
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    unsigned iteration;
+
+    for (iteration = 0; iteration < 50000; iteration++) {
+        unsigned ihl = 5 + (unsigned)(rng % 11); /* valid IPv4 IHL: 5..15 */
+        unsigned header_length = ihl * 4;
+        unsigned old_length;
+        unsigned new_length;
+        unsigned ip_id;
+        unsigned ip_me;
+        unsigned ip_them;
+        unsigned partial;
+        unsigned fast;
+        unsigned slow;
+        unsigned verify;
+        unsigned i;
+
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        for (i = 0; i < header_length; i += 2) {
+            uint64_t x = rng * 0x2545F4914F6CDD1DULL;
+            header[i] = (unsigned char)(x >> 56);
+            if (i + 1 < header_length)
+                header[i + 1] = (unsigned char)(x >> 48);
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+        }
+        header[0] = (unsigned char)(0x40 | ihl);
+        old_length = (unsigned)((rng >> 16) & 0xFFFF);
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        new_length = (unsigned)((rng >> 16) & 0xFFFF);
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        ip_id = (unsigned)(rng & 0xFFFF);
+        ip_me = (unsigned)(rng >> 32);
+        ip_them = (unsigned)((rng * 0x2545F4914F6CDD1DULL) >> 32);
+
+        header[4] = 0;
+        header[5] = 0;
+        header[10] = 0;
+        header[11] = 0;
+        for (i = 12; i < 20; i++)
+            header[i] = 0;
+        header[2] = (unsigned char)(old_length >> 8);
+        header[3] = (unsigned char)old_length;
+        partial = ip_header_checksum(header, 0, header_length);
+
+        fast = ipv4_header_checksum_finish(partial, old_length, new_length,
+                                           ip_id, ip_me, ip_them);
+
+        header[2] = (unsigned char)(new_length >> 8);
+        header[3] = (unsigned char)new_length;
+        header[4] = (unsigned char)(ip_id >> 8);
+        header[5] = (unsigned char)ip_id;
+        header[12] = (unsigned char)(ip_me >> 24);
+        header[13] = (unsigned char)(ip_me >> 16);
+        header[14] = (unsigned char)(ip_me >> 8);
+        header[15] = (unsigned char)ip_me;
+        header[16] = (unsigned char)(ip_them >> 24);
+        header[17] = (unsigned char)(ip_them >> 16);
+        header[18] = (unsigned char)(ip_them >> 8);
+        header[19] = (unsigned char)ip_them;
+
+        slow = (~ip_header_checksum(header, 0, header_length)) & 0xFFFF;
+        if (fast != slow) {
+            fprintf(stderr,
+                    "[-] template: IPv4 incremental checksum mismatch "
+                    "(iteration %u, ihl %u, old %u, new %u, id %u, "
+                    "fast %04x, slow %04x)\n",
+                    iteration, ihl, old_length, new_length, ip_id,
+                    fast, slow);
+            return 1;
+        }
+
+        header[10] = (unsigned char)(fast >> 8);
+        header[11] = (unsigned char)fast;
+        verify = ip_header_checksum(header, 0, header_length);
+        if (verify != 0xFFFF) {
+            fprintf(stderr,
+                    "[-] template: IPv4 checksum does not verify "
+                    "(iteration %u, ihl %u, checksum %04x, folded %04x)\n",
+                    iteration, ihl, fast, verify);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/***************************************************************************
  ***************************************************************************/
 int
 template_selftest(void)
@@ -1533,6 +1677,8 @@ template_selftest(void)
         fprintf(stderr, "[-] templ-tcp-hdr: selftest failed\n");
         return 1;
     }
+
+    failures += ipv4_checksum_update_selftest();
 
 
     memset(tmplset, 0, sizeof(tmplset[0]));
