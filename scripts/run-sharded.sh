@@ -12,6 +12,17 @@
 # masscan's SYN cookie verification already drops the other shards'
 # responses.
 #
+# TCP-only scope: this launcher and its automatic capture filter are for
+# TCP port scans. For a plain TCP scan each shard gets a kernel/libpcap
+# BPF filter:
+#   arp or icmp or icmp6 or (tcp and dst portrange <shard src-ports>)
+# so ARP/NDP still work, while TCP replies for other shards' source ports
+# never enter this shard's pcap ring or userspace. A user-supplied --bpf
+# is passed unchanged and no automatic filter is added. Non-TCP scan
+# options/port prefixes, VLAN-tagged scans, and custom --bpf deliberately
+# fall back to unfiltered capture so the script cannot filter out valid
+# replies.
+#
 # CPU count: nproc (respects affinity/cgroup limits) -> getconf
 # _NPROCESSORS_ONLN -> /proc/cpuinfo -> 1. Optional MASSCAN_SHARDS
 # overrides the shard count (clamped to 1..min(64, CPUs)).
@@ -632,7 +643,7 @@ for tok in "$@"; do
         --ports=*) TOTAL_PORTS=$(( TOTAL_PORTS + $(count_ports "${tok#--ports=}") )) ;;
         -iL) _wantfile=1 ;;
         -iL*) _f="${tok#-iL}"; if [ -n "$_f" ] && [ ! -f "$_f" ]; then echo "[-] warning: target list file not found: $_f" >&2; elif [ -n "$_f" ]; then TOTAL_IPS=$(count_ips_file "$_f"); fi ;;
-        --rate|--max-rate|--adapter-port|--adapter-ip|--source-ip|--router-ip|--router-mac|--interface|--wait|--retries|--shard|--seed|--output-format|--output-filename|--excludefile|--exclude|--top-ports|--banners|--nmap-payloads|--http-method|--http-body|--http-url|--spoof-ip|--spoof-mac|--source-mac|--echo-interval|--offset|--ttl|--mtu) _skipnext=1 ;;
+        --rate|--max-rate|--adapter-port|--adapter-ip|--source-ip|--router-ip|--router-mac|--interface|--wait|--retries|--shard|--seed|--bpf|--output-format|--output-filename|--excludefile|--exclude|--top-ports|--banners|--nmap-payloads|--http-method|--http-body|--http-url|--spoof-ip|--spoof-mac|--source-mac|--echo-interval|--offset|--ttl|--mtu) _skipnext=1 ;;
         -*=*) : ;;
         -*) : ;;
         *)
@@ -644,6 +655,55 @@ for tok in "$@"; do
 done
 [ "$TOTAL_PORTS" -gt 0 ] || TOTAL_PORTS=65535
 TOTAL_PROBES="$(awk -v a="$TOTAL_IPS" -v b="$TOTAL_PORTS" 'BEGIN{ printf "%.0f", a*b }')"
+
+# --- per-shard kernel capture filter (TCP port scans only) ----------------
+# Each shard owns a disjoint source-port block. In the kernel, keep ARP
+# (gateway resolution and replies to ARP for us), ICMP/ICMPv6 (NDP for
+# IPv6 and diagnostic handlers), and only the TCP replies whose
+# destination port is this shard's source-port block. Never override an
+# explicit --bpf, and stay unfiltered for anything that is not a plain
+# TCP scan (accuracy first: unfiltered is slower, not wrong).
+SCAN_HAS_BPF=0
+SCAN_BPF_SKIP=""
+_prev_port=0
+for _tok in "$@"; do
+    if [ "$_prev_port" = 1 ]; then
+        case "$_tok" in
+            *[UuSsOoIi]:*) SCAN_BPF_SKIP="${SCAN_BPF_SKIP:-non-TCP port specifier}" ;;
+        esac
+        _prev_port=0
+    fi
+    case "$_tok" in
+        --bpf|--bpf=*) SCAN_HAS_BPF=1 ;;
+        --vlan|--adapter-vlan|--vlan=*|--adapter-vlan=*)
+            SCAN_BPF_SKIP="${SCAN_BPF_SKIP:-VLAN-tagged scan}" ;;
+        --ping|--ping-sweep|--udp-ports|--udp-port|--oprotos|--oproto|--arp|--arpscan|\
+        --ping=*|--ping-sweep=*|--udp-ports=*|--udp-port=*|--oprotos=*|--oproto=*|--arp=*|--arpscan=*)
+            SCAN_BPF_SKIP="${SCAN_BPF_SKIP:-non-TCP scan option}" ;;
+        -p) _prev_port=1 ;;
+        -p*)
+            case "${_tok#-p}" in
+                *[UuSsOoIi]:*) SCAN_BPF_SKIP="${SCAN_BPF_SKIP:-non-TCP port specifier}" ;;
+            esac ;;
+        --ports|--port|--dst-port|--dest-port|--destination-port|--target-port|--tcp-ports|--tcp-port)
+            _prev_port=1 ;;
+        --ports=*|--port=*|--dst-port=*|--dest-port=*|--destination-port=*|--target-port=*|--tcp-ports=*|--tcp-port=*)
+            case "${_tok#*=}" in
+                *[UuSsOoIi]:*) SCAN_BPF_SKIP="${SCAN_BPF_SKIP:-non-TCP port specifier}" ;;
+            esac ;;
+    esac
+done
+SHARD_BPF=()
+if [ "$SCAN_HAS_BPF" = 1 ]; then
+    BPF_NOTE="user --bpf supplied: passed unchanged to every shard; no automatic per-shard filter"
+elif [ -n "$SCAN_BPF_SKIP" ]; then
+    BPF_NOTE="automatic per-shard kernel BPF skipped ($SCAN_BPF_SKIP): capturing unfiltered"
+else
+    for (( _i=1; _i<=SHARDS; _i++ )); do
+        SHARD_BPF[$_i]="arp or icmp or icmp6 or (tcp and dst portrange ${SHARD_PORTRANGE[$_i]})"
+    done
+    BPF_NOTE="per-shard kernel BPF enabled (TCP-only scan): ARP + ICMP/ICMPv6 + each shard's own TCP reply port range"
+fi
 
 # Effective retries: built-in default 2 (see launches below), overridden
 # by the LAST --retries/--retry/--max-retries in the scan args (masscan
@@ -678,6 +738,7 @@ echo "[+] detected $NPROC CPU(s) -> $SHARDS shard(s)${_SHARD_OVERRIDE_NOTE}: eac
 for (( _i=1; _i<=SHARDS; _i++ )); do
     echo "[+] shard $_i/$SHARDS: cpus=${SHARD_CPUSET[$_i]} rate=${SHARD_RATE[$_i]} src-ports=${SHARD_PORTRANGE[$_i]} -> ${PREFIX}.shard${_i}.lst"
 done
+echo "[+] $BPF_NOTE"
 if [ "${#SEEDARGS[@]}" -gt 0 ]; then
     echo "[+] shared seed ${SEEDARGS[1]} for all shards (same permutation => disjoint coverage)"
 fi
@@ -766,6 +827,8 @@ PIDS=()
 for (( _i=1; _i<=SHARDS; _i++ )); do
     _src_args=()
     [ -n "${SHARD_SRC[$_i]:-}" ] && _src_args=(--source-ip "${SHARD_SRC[$_i]}")
+    _bpf_args=()
+    [ -n "${SHARD_BPF[$_i]:-}" ] && _bpf_args=(--bpf "${SHARD_BPF[$_i]}")
     _pin=()
     if [ "${#_PIN[@]}" -gt 0 ]; then
         _pin=("${_PIN[@]}" "${SHARD_CPUSET[$_i]}")
@@ -773,7 +836,7 @@ for (( _i=1; _i<=SHARDS; _i++ )); do
     "${_pin[@]}" "$BIN" \
         --shard "${_i}/${SHARDS}" --rate "${SHARD_RATE[$_i]}" \
         --adapter-port "${SHARD_PORTRANGE[$_i]}" \
-        "${SEEDARGS[@]}" \
+        "${SEEDARGS[@]}" "${_bpf_args[@]}" \
         --retries "$EFF_RETRIES" --output-format list \
         --output-filename "${PREFIX}.shard${_i}.lst" \
         "${_src_args[@]}" "$@" >> "${PREFIX}.shards.log" 2>&1 &

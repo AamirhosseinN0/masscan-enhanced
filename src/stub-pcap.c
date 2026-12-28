@@ -267,6 +267,35 @@ static const char*null_PCAP_GETERR(pcap_t *p)
 	UNUSEDPARM(p);
 	return "(unknown)";
 }
+/* Capture-filter API. Returning -1 from compile/setfilter (rather than 0)
+ * tells the caller that filtering is unavailable so it can continue with
+ * unfiltered capture instead of silently losing every packet. */
+static int null_PCAP_COMPILE(pcap_t *p, struct bpf_program *fp,
+                             const char *str, int optimize, unsigned int netmask)
+{
+#ifdef STATICPCAP
+    return pcap_compile(p, fp, str, optimize, netmask);
+#endif
+    UNUSEDPARM(p); UNUSEDPARM(fp); UNUSEDPARM(str);
+    UNUSEDPARM(optimize); UNUSEDPARM(netmask);
+    return -1;
+}
+static int null_PCAP_SETFILTER(pcap_t *p, struct bpf_program *fp)
+{
+#ifdef STATICPCAP
+    return pcap_setfilter(p, fp);
+#endif
+    UNUSEDPARM(p); UNUSEDPARM(fp);
+    return -1;
+}
+static void null_PCAP_FREECODE(struct bpf_program *fp)
+{
+#ifdef STATICPCAP
+    pcap_freecode(fp);
+    return;
+#endif
+    UNUSEDPARM(fp);
+}
 static const char *null_PCAP_DEV_NAME(const pcap_if_t *dev)
 {
     return dev->name;
@@ -422,6 +451,9 @@ pl->func_err=0, pl->datalink = null_##PCAP_DATALINK;
     DOLINK(PCAP_DATALINK_VAL_TO_NAME , datalink_val_to_name);
     DOLINK(PCAP_PERROR          , perror);
     DOLINK(PCAP_GETERR          , geterr);
+    DOLINK(PCAP_COMPILE         , compile);
+    DOLINK(PCAP_SETFILTER       , setfilter);
+    DOLINK(PCAP_FREECODE        , freecode);
 
 
     /* pseudo functions that don't exist in the libpcap interface */

@@ -773,7 +773,7 @@ receive_thread(void *v)
         unsigned port_them;
         unsigned seqno_me;
         unsigned seqno_them;
-        unsigned cookie;
+        unsigned cookie = 0;
         unsigned Q = 0;
 
         /*
@@ -823,14 +823,6 @@ receive_thread(void *v)
         
         assert(ip_me.version != 0);
         assert(ip_them.version != 0);
-
-        switch (parsed.ip_protocol) {
-        case 132: /* SCTP */
-            cookie = syn_cookie(ip_them, port_them | (Proto_SCTP<<16), ip_me, port_me, entropy) & 0xFFFFFFFF;
-            break;
-        default:
-            cookie = syn_cookie(ip_them, port_them, ip_me, port_me, entropy) & 0xFFFFFFFF;
-        }
 
         /* verify: my IP address */
         if (!is_my_ip(stack->src, ip_me)) {
@@ -925,12 +917,23 @@ receive_thread(void *v)
                 handle_icmp(out, secs, px, length, &parsed, entropy);
                 continue;
             case FOUND_SCTP:
+                cookie = syn_cookie(ip_them, port_them | (Proto_SCTP<<16), ip_me, port_me, entropy) & 0xFFFFFFFF;
                 handle_sctp(out, secs, px, length, cookie, &parsed, entropy);
                 break;
             case FOUND_OPROTO: /* other IP proto */
+                cookie = syn_cookie(ip_them, port_them, ip_me, port_me, entropy) & 0xFFFFFFFF;
                 handle_oproto(out, secs, px, length, &parsed, entropy);
                 break;
             case FOUND_TCP:
+                /*
+                 * Replies to another shard's source ports are discarded
+                 * below by is_my_port(). Check that first so unrelated TCP
+                 * traffic never pays for the SipHash SYN-cookie computation.
+                 * The SYN-cookie calculation itself is unchanged.
+                 */
+                if (!is_my_port(stack->src, port_me))
+                    continue;
+                cookie = syn_cookie(ip_them, port_them, ip_me, port_me, entropy) & 0xFFFFFFFF;
                 /* fall down to below */
                 break;
             default:
@@ -938,7 +941,8 @@ receive_thread(void *v)
         }
 
 
-        /* verify: my port number */
+        /* verify: my port number (TCP already checked before its cookie;
+         * keep this for the non-TCP paths that fall through to here) */
         if (!is_my_port(stack->src, port_me))
             continue;
         if (parms->masscan->nmap.packet_trace)

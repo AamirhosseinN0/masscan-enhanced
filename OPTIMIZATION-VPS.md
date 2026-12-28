@@ -27,7 +27,8 @@ run your scans. Already inside a clone: `bash scripts/setup-vps.sh`.
 | File | Change |
 |---|---|
 | `Makefile` | Linux: `-O3 -march=native -mtune=native -DNDEBUG -flto` (was `-O2` generic, asserts on) |
-| `src/rawsock.c` | Snaplen 65536 → 2048 (RX drops >1514 B anyway); `pcap_set_buffer_size(128 MiB)` before activate (non-fatal if refused); **AF_PACKET TX ring** (TPACKET_V2, 16384×2048 B frames, `PACKET_QDISC_BYPASS`) replacing per-packet `pcap_sendpacket` syscalls. Any ring setup failure falls back to libpcap automatically. Escape hatch: `MASSCAN_NO_TXRING=1` |
+| `src/rawsock.c` + `src/stub-pcap.[ch]` | Snaplen 65536 → 2048 (RX drops >1514 B anyway); `pcap_set_buffer_size(128 MiB)` before activate (non-fatal if refused); **AF_PACKET TX ring** (TPACKET_V2, 16384×2048 B frames, `PACKET_QDISC_BYPASS`) replacing per-packet `pcap_sendpacket` syscalls. Any ring setup failure falls back to libpcap automatically. Escape hatch: `MASSCAN_NO_TXRING=1`. The `--bpf` filter is now compiled and installed with libpcap (`pcap_compile`/`pcap_setfilter`); if filter setup fails, capture continues unfiltered rather than dropping an entire scan. |
+| `src/main.c` | TCP replies are checked against this shard's source-port range before the SYN-cookie SipHash is calculated. Non-TCP handlers keep their original order. |
 | `src/pixie-threads.c` + `src/main.c` | CPU affinity actually enabled (was stubbed out; old code also pinned to `processor+1`, invalid on 4 cores). TX → even CPU, RX → odd CPU, taken modulo the process cpuset so `taskset` sharding works |
 | `src/output.c` | No `fflush(stdout)` per found port unless stdout is a real tty |
 
@@ -115,6 +116,27 @@ the total `--rate`, a disjoint power-of-two `--adapter-port` block
 space. Override the shard count with `MASSCAN_SHARDS=<n>` (clamped
 to 1..min(64, CPUs)). The launch lines print the full plan.
 
+**TCP-only scope and per-shard capture filter.** This launcher is
+intended for TCP port scans. For a plain TCP scan, each shard gets its
+own kernel/libpcap BPF filter:
+
+```text
+arp or icmp or icmp6 or (tcp and dst portrange <shard source-port block>)
+```
+
+Example (4 shards): shard 1 gets `dst portrange 16384-24575`, shard 2
+`24576-32767`, and so on. ARP is kept for gateway resolution and for
+answering ARP requests for our IP; ICMP/ICMPv6 keeps NDP and the
+diagnostic handlers working. All other shards' TCP replies are discarded
+by the kernel before they enter this process's pcap ring or userspace.
+`run-sharded.sh` inspects `--bpf`; a user-supplied filter is passed to
+every shard unchanged and no automatic filter is added. Non-TCP scan
+options or port prefixes (`U:`, `S:`, `O:`, `I:`), VLAN-tagged scans,
+and custom `--bpf` stay unfiltered so a too-narrow filter cannot lose
+valid results. Filter compile/install failure also falls back to
+unfiltered capture (it is slower, not wrong). Every filter change must
+still pass the golden scan diff and zero-drop sweep below.
+
 Long port lists (thousands of ports) truncate when typed/pasted at the
 prompt — import them from a file instead. Four files ship in `scripts/`:
 `masscan_ports_tcp_part1.txt`, `masscan_ports_tcp_part2.txt`,
@@ -133,7 +155,8 @@ sorted and compressed into ranges, so the 6,483-port two-part list
 becomes a ~7 KB `-p` spec. Regression test:
 `bash scripts/test-run-sharded-ports.sh` and
 `bash scripts/test-run-sharded-shards.sh` (fake masscan, no scanning;
-the second covers CPU detection, shard plan, ports and shared seed).
+the second covers CPU detection, shard plan, ports, shared seed, and
+per-shard/custom/unfiltered BPF selection).
 
 `run-sharded.sh` detects the usable CPU count, starts one shard per
 CPU pair (8 vCPUs -> 4 shards pinned to CPUs 0-1, 2-3, 4-5, 6-7), splits
@@ -169,9 +192,11 @@ so 500k pps ≈ 336 Mbps, 1M pps ≈ 672 Mbps.
 - **No PF_RING DNA / DPDK.** Both need a supported physical NIC/driver;
   virtio-net vNICs cannot use them.
 - **No AF_PACKET RX ring / multi-RX workers.** RX still goes through
-  libpcap (now with a 128 MiB buffer). This is the next lever if the
-  sweep shows RX-bound behavior; it needs `PACKET_FANOUT` fanout to
-  multiple RX threads, which is an architecture change best validated
-  against your VPS with the golden test above.
+  libpcap (now with a 128 MiB buffer), but each shard's libpcap handle
+  has the per-shard kernel BPF filter above, so it no longer copies every
+  shard's replies. A custom RX ring/PACKET_FANOUT stays the next lever
+  only if profiling shows RX is still bound after filtering; it needs an
+  architecture change best validated against your VPS with the golden
+  test above.
 - `--banners` remains a separate, slower second phase: scan SYN-only
   at full rate first, then banner-grab only the live hosts found.

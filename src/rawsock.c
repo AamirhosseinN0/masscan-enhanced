@@ -867,10 +867,6 @@ rawsock_init_adapter(const char *adapter_name,
     struct Adapter *adapter;
     char errbuf[PCAP_ERRBUF_SIZE] = "pcap";
 
-    /* BPF filter not supported on some platforms, so ignore this compiler
-     * warning when unused */
-    UNUSEDPARM(bpf_filter);
-
     adapter = CALLOC(1, sizeof(*adapter));
     adapter->is_packet_trace = is_packet_trace;
     adapter->pt_start = 1.0 * pixie_gettime() / 1000000.0;
@@ -1093,6 +1089,49 @@ rawsock_init_adapter(const char *adapter_name,
                 break;
         }
 
+    }
+
+    /*----------------------------------------------------------------
+     * Optional kernel capture filter (run-sharded passes one per shard).
+     *
+     * libpcap compiles this to classic BPF and attaches it to the live
+     * capture before packets are read, so unrelated replies never enter
+     * this process's pcap ring or userspace. Filtering is an optimization
+     * only: if the symbols are unavailable or compile/install fails, keep
+     * capturing unfiltered. That is slower but cannot lose scan results.
+     *----------------------------------------------------------------*/
+    if (!is_pcap_file && adapter->pcap != NULL
+            && bpf_filter != NULL && bpf_filter[0] != '\0') {
+        if (PCAP.compile == NULL || PCAP.setfilter == NULL) {
+            LOG(0, "[-] if(%s): capture filter unavailable in this libpcap; continuing unfiltered\n",
+                adapter_name);
+        } else {
+            struct bpf_program program;
+            int filter_err;
+
+            memset(&program, 0, sizeof(program));
+            /* All-ones netmask is libpcap's "unknown" mask. The generated
+             * filters use only ARP/ICMP/TCP and dst portrange, not broadcast
+             * shorthand, so they do not depend on the network mask. */
+            filter_err = PCAP.compile(adapter->pcap, &program, bpf_filter, 1, 0xFFFFFFFFu);
+            if (filter_err != 0) {
+                const char *msg = PCAP.geterr ? PCAP.geterr(adapter->pcap) : NULL;
+                LOG(0, "[-] if(%s): capture filter compile failed: %s; continuing unfiltered\n",
+                    adapter_name, msg ? msg : "unknown error");
+            } else {
+                filter_err = PCAP.setfilter(adapter->pcap, &program);
+                if (filter_err != 0) {
+                    const char *msg = PCAP.geterr ? PCAP.geterr(adapter->pcap) : NULL;
+                    LOG(0, "[-] if(%s): capture filter install failed: %s; continuing unfiltered\n",
+                        adapter_name, msg ? msg : "unknown error");
+                } else {
+                    LOG(1, "[+] if(%s): capture filter installed: %s\n",
+                        adapter_name, bpf_filter);
+                }
+                if (PCAP.freecode != NULL)
+                    PCAP.freecode(&program);
+            }
+        }
     }
 
     /*----------------------------------------------------------------

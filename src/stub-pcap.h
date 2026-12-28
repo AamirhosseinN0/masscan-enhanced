@@ -37,6 +37,15 @@ struct pcap_timeval {
 struct pcap;
 typedef struct pcap pcap_t;
 
+/* Compiled libpcap filter program. Keep the ABI layout local instead of
+ * including system libpcap headers: this is the public bpf_program layout
+ * (32-bit instruction count followed by the instruction pointer). */
+struct bpf_insn;
+struct bpf_program {
+    unsigned int bf_len;
+    struct bpf_insn *bf_insns;
+};
+
 /* Forward reference of opaque 'pcap_if_t' structure */
 struct pcap_if;
 typedef struct pcap_if pcap_if_t;
@@ -109,6 +118,9 @@ typedef int         (*PCAP_SETDIRECTION)(pcap_t *, pcap_direction_t);
 typedef const char *(*PCAP_DATALINK_VAL_TO_NAME)(int dlt);
 typedef void        (*PCAP_PERROR)(pcap_t *p, char *prefix);
 typedef const char *(*PCAP_GETERR)(pcap_t *p);
+typedef int         (*PCAP_COMPILE)(pcap_t *p, struct bpf_program *fp, const char *str, int optimize, unsigned int netmask);
+typedef int         (*PCAP_SETFILTER)(pcap_t *p, struct bpf_program *fp);
+typedef void        (*PCAP_FREECODE)(struct bpf_program *fp);
 typedef const char *(*PCAP_DEV_NAME)(const pcap_if_t *dev);
 typedef const char *(*PCAP_DEV_DESCRIPTION)(const pcap_if_t *dev);
 typedef const pcap_if_t *(*PCAP_DEV_NEXT)(const pcap_if_t *dev);
@@ -176,6 +188,9 @@ struct PcapFunctions {
     PCAP_DATALINK_VAL_TO_NAME datalink_val_to_name;
     PCAP_PERROR             perror;
     PCAP_GETERR             geterr;
+    PCAP_COMPILE            compile;
+    PCAP_SETFILTER          setfilter;
+    PCAP_FREECODE           freecode;
     
     /* Accessor functions for opaque data structure, don't really
      * exist in libpcap */

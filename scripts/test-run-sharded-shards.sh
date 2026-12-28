@@ -115,7 +115,7 @@ run_cli() { # $1 = log file, rest = run-sharded args; env: STUB_NPROC etc.
 }
 
 # Normalize the record into one TSV row per shard invocation, sorted by index:
-# idx shard cpus rate portrange seed seedcount retries fmt outfile
+# idx shard cpus rate portrange seed seedcount retries fmt outfile bpf bpfcount
 build_plan() {
     for _f in "$RECORD.d"/*; do
         [ -f "$_f" ] && cat "$_f"
@@ -124,21 +124,23 @@ build_plan() {
         /^ARG=/  { a[++n] = substr($0, 5) }
         /^---$/ {
             shard = ""; rate = ""; portr = ""; seed = ""; seeds = 0
-            retries = ""; outf = ""; fmt = ""
+            retries = ""; outf = ""; fmt = ""; bpf = ""; bpfs = 0
             for (i = 1; i <= n; i++) {
                 if (a[i] == "--shard") shard = a[++i]
                 else if (a[i] == "--rate") rate = a[++i]
                 else if (a[i] == "--adapter-port") portr = a[++i]
                 else if (a[i] == "--seed") { seed = a[++i]; seeds++ }
                 else if (a[i] ~ /^--seed=/) { seed = substr(a[i], 8); seeds++ }
+                else if (a[i] == "--bpf") { bpf = a[++i]; bpfs++ }
+                else if (a[i] ~ /^--bpf=/) { bpf = substr(a[i], 7); bpfs++ }
                 else if (a[i] == "--retries") retries = a[++i]
                 else if (a[i] == "--output-filename") outf = a[++i]
                 else if (a[i] == "--output-format") fmt = a[++i]
             }
             split(shard, s, "/")
             idx = s[1] + 0
-            printf "%d\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", \
-                idx, shard, cpus, rate, portr, seed, seeds, retries, fmt, outf
+            printf "%d\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%d\n", \
+                idx, shard, cpus, rate, portr, seed, seeds, retries, fmt, outf, bpf, bpfs
             n = 0; cpus = ""
         }
         END { }
@@ -162,6 +164,19 @@ check_eq() { # $1 = description, $2 = got, $3 = expected
     fi
 }
 
+check_auto_bpf() { # $1 = case name; every shard gets exactly its own TCP filter
+    local name="$1" i n range got
+    n="$(nrows)"
+    for (( i=1; i<=n; i++ )); do
+        range="$(row "$i" 5)"
+        got="$(row "$i" 11)"
+        check_eq "$name shard $i BPF" "$got" \
+            "arp or icmp or icmp6 or (tcp and dst portrange $range)"
+    done
+    check_eq "$name one BPF per shard" \
+        "$(col 12 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "1"
+}
+
 check_plan() { # $1 = name, $2 = expected shard phases, $3 = cpus, $4 = rates, $5 = ranges
     local name="$1" exp_shards="$2" exp_cpus="$3" exp_rates="$4" exp_ranges="$5"
     local n exp_seed
@@ -179,6 +194,7 @@ check_plan() { # $1 = name, $2 = expected shard phases, $3 = cpus, $4 = rates, $
     case "$exp_seed" in ''|*[!0-9]*) check_eq "$name numeric seed" "$exp_seed" "numeric" ;; esac
     check_eq "$name identical seeds" "$(col 6 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "$exp_seed"
     check_eq "$name one --seed per shard" "$(col 7 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "1"
+    check_auto_bpf "$name"
 }
 
 # --- Case A: 8 vCPUs -> 4 shards on CPU pairs 0-1..6-7 ---------------------
@@ -237,6 +253,7 @@ check_eq "F-2vcpu rate" "$(col 4)" "100000"
 check_eq "F-2vcpu port range" "$(col 5)" "16384-49151"
 check_eq "F-2vcpu no seed added for single shard" "$(col 7)" "0"
 check_eq "F-2vcpu merged result lines" "$(wc -l < "$CASE/outF.lst" | tr -d ' ')" "2"
+check_auto_bpf "F-2vcpu"
 
 # --- Case G: 1 vCPU -> 1 shard pinned to CPU 0 -----------------------------
 reset_case; STUB_NPROC=1 run_cli "$WORK/logG.txt" 50000 outG 127.0.0.1 -p80
@@ -245,6 +262,7 @@ check_eq "G-1vcpu shard count" "$(nrows)" "1"
 check_eq "G-1vcpu cpu slice" "$(col 3)" "0"
 check_eq "G-1vcpu rate" "$(col 4)" "50000"
 check_eq "G-1vcpu port range" "$(col 5)" "16384-49151"
+check_auto_bpf "G-1vcpu"
 
 # --- Case H: nproc fails -> getconf fallback (8) -> 4 shards --------------
 reset_case; STUB_NPROC=FAIL STUB_GETCONF=8 run_cli "$WORK/logH.txt" 800000 outH 127.0.0.1 -p80
@@ -259,12 +277,14 @@ build_plan
 check_eq "J-user-seed shard count" "$(nrows)" "4"
 check_eq "J-user-seed values" "$(col 6 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "12345"
 check_eq "J-user-seed one per shard" "$(col 7 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "1"
+check_auto_bpf "J-user-seed"
 
 # --- Case K: user --seed=<n> equals form is respected ----------------------
 reset_case; STUB_NPROC=4 run_cli "$WORK/logK.txt" 400000 outK 127.0.0.1 -p80 --seed=777
 build_plan
 check_eq "K-user-seed-equals values" "$(col 6 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "777"
 check_eq "K-user-seed-equals one per shard" "$(col 7 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "1"
+check_auto_bpf "K-user-seed-equals"
 
 # --- Case L: MASSCAN_SHARDS=2 override on 8 vCPUs -> 2 shards, 4 CPUs each -
 reset_case; STUB_NPROC=8 MASSCAN_SHARDS=2 run_cli "$WORK/logL.txt" 400000 outL 127.0.0.1 -p80
@@ -294,6 +314,10 @@ check_eq "N-cap64 last cpu slice" "$(row 64 3)" "128-129"
 check_eq "N-cap64 last shard phase" "$(row 64 2)" "64/64"
 check_eq "N-cap64 last port range" "$(row 64 5)" "48640-49151"
 check_eq "N-cap64 rate sum" "$(col 4 | awk '{ for (i=1;i<=NF;i++) s+=$i } END { print s }')" "640000"
+check_eq "N-cap64 first shard BPF" "$(row 1 11)" \
+    "arp or icmp or icmp6 or (tcp and dst portrange 16384-16895)"
+check_eq "N-cap64 last shard BPF" "$(row 64 11)" \
+    "arp or icmp or icmp6 or (tcp and dst portrange 48640-49151)"
 
 # --- Case P: stale shard files from a previous run are removed -------------
 reset_case
@@ -307,6 +331,59 @@ else
     echo "PASS P-stale-cleanup: stale shard file removed"
 fi
 check_eq "P-stale-cleanup merged lines" "$(wc -l < "$CASE/outP.lst" | tr -d ' ')" "3"
+check_auto_bpf "P-stale-cleanup"
+
+# --- Case Q: user --bpf is respected verbatim, once per shard, no auto filter
+reset_case; STUB_NPROC=4 run_cli "$WORK/logQ.txt" 400000 outQ 127.0.0.1 -p80 \
+    --bpf "tcp and dst port 80 and host 10.0.0.1"
+build_plan
+check_eq "Q-custom-bpf shard count" "$(nrows)" "2"
+check_eq "Q-custom-bpf shard 1 filter" "$(row 1 11)" "tcp and dst port 80 and host 10.0.0.1"
+check_eq "Q-custom-bpf shard 2 filter" "$(row 2 11)" "tcp and dst port 80 and host 10.0.0.1"
+check_eq "Q-custom-bpf one per shard" \
+    "$(col 12 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "1"
+if grep -q "user --bpf supplied" "$WORK/logQ.txt"; then
+    echo "PASS Q-custom-bpf launch summary notes user filter"
+else
+    echo "FAIL Q-custom-bpf launch summary missing user-filter note" >&2; FAILURES=$((FAILURES + 1))
+fi
+if grep -q "total probes: 1 unique pairs" "$WORK/logQ.txt"; then
+    echo "PASS Q-custom-bpf filter text not counted as a scan target"
+else
+    echo "FAIL Q-custom-bpf filter text distorted total probe count" >&2; FAILURES=$((FAILURES + 1))
+fi
+
+# --- Case R: --bpf=<filter> equals form also accepted and not duplicated --
+reset_case; STUB_NPROC=4 run_cli "$WORK/logR.txt" 400000 outR 127.0.0.1 -p443 \
+    "--bpf=tcp and dst port 443"
+build_plan
+check_eq "R-custom-bpf-equals shard count" "$(nrows)" "2"
+check_eq "R-custom-bpf-equals shard 1 filter" "$(row 1 11)" "tcp and dst port 443"
+check_eq "R-custom-bpf-equals one per shard" \
+    "$(col 12 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "1"
+
+# --- Case S: VLAN scans stay unfiltered (VLAN tags would not match `tcp`) --
+reset_case; STUB_NPROC=4 run_cli "$WORK/logS.txt" 400000 outS 127.0.0.1 -p80 \
+    --vlan 100
+build_plan
+check_eq "S-vlan no auto BPF per shard" \
+    "$(col 12 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "0"
+if grep -q "automatic per-shard kernel BPF skipped (VLAN-tagged scan)" "$WORK/logS.txt"; then
+    echo "PASS S-vlan launch summary explains unfiltered fallback"
+else
+    echo "FAIL S-vlan launch summary missing unfiltered note" >&2; FAILURES=$((FAILURES + 1))
+fi
+
+# --- Case T: non-TCP port prefix (UDP) stays unfiltered for accuracy -------
+reset_case; STUB_NPROC=4 run_cli "$WORK/logT.txt" 400000 outT 127.0.0.1 -pU:53
+build_plan
+check_eq "T-udp no auto BPF per shard" \
+    "$(col 12 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "0"
+if grep -q "automatic per-shard kernel BPF skipped (non-TCP port specifier)" "$WORK/logT.txt"; then
+    echo "PASS T-udp launch summary explains unfiltered fallback"
+else
+    echo "FAIL T-udp launch summary missing unfiltered note" >&2; FAILURES=$((FAILURES + 1))
+fi
 
 if [ "$FAILURES" -ne 0 ]; then
     echo "RESULT: $FAILURES shard-plan case(s) FAILED" >&2
