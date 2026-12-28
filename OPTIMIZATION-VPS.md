@@ -97,12 +97,23 @@ diff <(sort golden.lst) <(sort test.lst)   # must be empty (modulo hosts that fl
 
 Repeat the optimized run 3×; results must be stable and drop-free.
 
-## Step 5 — production runs: 2 shards, all 4 cores
+## Step 5 — production runs: one shard per CPU pair (all cores)
 
 ```bash
 ./scripts/run-sharded.sh 400000 results 10.0.0.0/8 -p80,443
-# -> results.shard1.lst + results.shard2.lst, merged sorted to results.lst
+# -> results.shard1.lst .. results.shardN.lst, merged sorted to results.lst
 ```
+
+Shard count is derived from the detected CPU count: `N = CPUs / 2`
+(4 vCPUs -> 2 shards, 8 -> 4, 16 -> 8; minimum 1, capped at 64;
+odd extra CPUs go to the first shards). Each masscan process runs
+exactly 2 threads (TX + RX), so each shard is pinned with `taskset`
+to its own contiguous CPU slice, gets `--shard i/N`, its share of
+the total `--rate`, a disjoint power-of-two `--adapter-port` block
+(16384-49151 split across shards), and all shards receive the same
+`--seed` so their BlackRock permutations partition the target
+space. Override the shard count with `MASSCAN_SHARDS=<n>` (clamped
+to 1..min(64, CPUs)). The launch lines print the full plan.
 
 Long port lists (thousands of ports) truncate when typed/pasted at the
 prompt — import them from a file instead. Four files ship in `scripts/`:
@@ -120,11 +131,16 @@ command line: `--ports-file live2`, `--ports-file masscan_ports_tcp_part1.txt`,
 `-p@masscan_livehost_tcp_part1.txt`. Files are merged, deduplicated,
 sorted and compressed into ranges, so the 6,483-port two-part list
 becomes a ~7 KB `-p` spec. Regression test:
-`bash scripts/test-run-sharded-ports.sh` (fake masscan, no scanning).
+`bash scripts/test-run-sharded-ports.sh` and
+`bash scripts/test-run-sharded-shards.sh` (fake masscan, no scanning;
+the second covers CPU detection, shard plan, ports and shared seed).
 
-`run-sharded.sh` pins shard 1 to CPUs 0–1 and shard 2 to CPUs 2–3 via
-`taskset`, splits `--rate`, and gives each shard a disjoint
-`--adapter-port` range (16384–32767 / 32768–49151 (16384 ports each — masscan requires the source-port range size to be a power of two)) so SYN-cookie
+`run-sharded.sh` detects the usable CPU count, starts one shard per
+CPU pair (8 vCPUs -> 4 shards pinned to CPUs 0-1, 2-3, 4-5, 6-7), splits
+`--rate` between them, shares one `--seed` across all shards, and gives
+each shard a disjoint power-of-two `--adapter-port` block inside
+16384-49151 (8192 ports each with 4 shards — masscan requires the
+source-port range size to be a power of two) so SYN-cookie
 verification demultiplexes responses. It forces `--retries 2` — keep
 retries; dropping them to "go faster" silently loses accuracy on lossy
 paths. Keep `--wait` at the default 10 s.
@@ -136,7 +152,7 @@ Scan time estimate: `time = addresses × ports × (retries+1) / rate + wait`.
 | Config | Typical gain |
 |---|---|
 | Optimized build + tuning only (1 process) | ~1.2–1.5× (more if the stock build was dropping on the small pcap buffer) |
-| + 2 shards (4 threads on 4 vCPU) | ~1.8–2.2× cumulative |
+| + sharding (one process per CPU pair; 4 threads on 4 vCPU, 8 threads on 8 vCPU) | ~1.8–2.2× cumulative on 4 vCPU |
 | + AF_PACKET TX ring (included above; this is the ring's effect) | up to ~3× cumulative when CPU-bound |
 | If provider polices pps first | ~1.0–1.2× — nothing to gain, keep the accuracy anyway |
 

@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
-# Run masscan as 2 sharded processes on disjoint CPU pairs.
+# Run masscan sharded across all detected CPUs: one 2-thread process
+# (1 TX + 1 RX) per CPU pair.
 #
-# Stock masscan uses exactly 2 threads (1 TX + 1 RX) per NIC no matter
-# how many cores exist. Two processes x --shard 1/2, 2/2, pinned with
-# taskset to opposite CPU halves, uses all 4 vCPUs. Demultiplexing:
-# each shard gets a disjoint --adapter-port range, and masscan's SYN
-# cookie verification already drops the other shard's responses.
+# Stock masscan uses exactly 2 threads per process no matter how many
+# cores exist. The script detects the usable CPU count and starts N/2
+# shards (8 vCPUs -> 4 shards, 16 -> 8; at least 1, capped at 64), each
+# pinned with taskset to its own contiguous CPU slice, with --shard i/N
+# and a share of the total rate. All shards share one --seed so their
+# BlackRock permutations line up and cover disjoint work. Demultiplexing:
+# each shard gets a disjoint power-of-two --adapter-port range, and
+# masscan's SYN cookie verification already drops the other shards'
+# responses.
+#
+# CPU count: nproc (respects affinity/cgroup limits) -> getconf
+# _NPROCESSORS_ONLN -> /proc/cpuinfo -> 1. Optional MASSCAN_SHARDS
+# overrides the shard count (clamped to 1..min(64, CPUs)).
 #
 # Usage:
 #   ./scripts/run-sharded.sh <total_rate> <output_prefix> <masscan args...>
@@ -43,9 +52,10 @@
 # including retry repeats, measured + mean pps, found count, ETA); per-hit
 # shard chatter goes to <output>.shards.log instead of the terminal.
 #
-# Optional env: SRC1/SRC2 = routed source IPs per shard (usually you
+# Optional env: SRC1..SRCN = routed source IPs per shard (usually you
 # only have one routed IP on a VPS - leave unset and port ranges demux),
-# MASSCAN_BIN = path to binary (default ./bin/masscan).
+# MASSCAN_BIN = path to binary (default ./bin/masscan),
+# MASSCAN_SHARDS = shard count override (default = detected CPUs / 2).
 set -euo pipefail
 
 BIN="${MASSCAN_BIN:-./bin/masscan}"
@@ -467,20 +477,126 @@ if [ "$RESUME" = 1 ] && [ -f "${PREFIX}.lst" ]; then
     fi
 fi
 
-NPROC="$(nproc)"
-HALF=$(( NPROC / 2 ))
-if [ "$HALF" -lt 1 ]; then HALF=1; fi
-C1="0-$((HALF - 1))"
-C2="$HALF-$((NPROC - 1))"
-RATE1=$(( RATE / 2 ))
-RATE2=$(( RATE - RATE1 ))
+# --- CPU detection + shard plan ------------------------------------------
+# One masscan process = 1 TX thread + 1 RX thread. Under taskset the TX
+# thread lands on the first allowed CPU and RX on the second, so a shard
+# can use at most 2 CPUs: give each shard its own pair. 8 vCPUs -> 4
+# shards (all 8 hardware threads busy), 4 -> 2, 2 or 1 -> 1. With an odd
+# CPU count the spare CPU goes to the first shard(s) (e.g. 5 CPUs -> 3+2).
+detect_cpu_count() {
+    local _n=""
+    if command -v nproc >/dev/null 2>&1; then
+        _n="$(nproc 2>/dev/null | head -n 1 | tr -dc '0-9')" || _n=""
+    fi
+    case "$_n" in ''|*[!0-9]*) _n="" ;; esac
+    if [ -z "$_n" ] || [ "$_n" -lt 1 ] 2>/dev/null; then
+        _n="$(getconf _NPROCESSORS_ONLN 2>/dev/null | head -n 1 | tr -dc '0-9')" || _n=""
+    fi
+    case "$_n" in ''|*[!0-9]*) _n="" ;; esac
+    if [ -z "$_n" ] || [ "$_n" -lt 1 ] 2>/dev/null; then
+        _n="$(grep -c '^processor[[:space:]]*:' /proc/cpuinfo 2>/dev/null | tr -dc '0-9')" || _n=""
+    fi
+    case "$_n" in ''|*[!0-9]*) _n="" ;; esac
+    [ -n "$_n" ] && [ "$_n" -ge 1 ] 2>/dev/null || _n=1
+    printf '%s\n' "$_n"
+}
 
-TASKSET=""
-command -v taskset >/dev/null && TASKSET="taskset -c"
+NPROC="$(detect_cpu_count)"
+MAX_SHARDS=64
+SHARDS=$(( NPROC / 2 ))
+[ "$SHARDS" -lt 1 ] && SHARDS=1
+[ "$SHARDS" -gt "$MAX_SHARDS" ] && SHARDS=$MAX_SHARDS
+_SHARD_OVERRIDE_NOTE=""
+if [ -n "${MASSCAN_SHARDS:-}" ]; then
+    case "$MASSCAN_SHARDS" in
+        ''|*[!0-9]*)
+            echo "[-] warning: MASSCAN_SHARDS=$MASSCAN_SHARDS is not a positive integer -- using auto ($SHARDS)" >&2 ;;
+        *)
+            _want=$(( 10#$MASSCAN_SHARDS ))
+            [ "$_want" -lt 1 ] && _want=1
+            [ "$_want" -gt "$NPROC" ] && _want="$NPROC"
+            [ "$_want" -gt "$MAX_SHARDS" ] && _want="$MAX_SHARDS"
+            SHARDS="$_want"
+            _SHARD_OVERRIDE_NOTE=" (MASSCAN_SHARDS override)"
+            ;;
+    esac
+fi
+[ "$SHARDS" -lt 1 ] && SHARDS=1
 
-SRCARGS1=(); SRCARGS2=()
-[ -n "${SRC1:-}" ] && SRCARGS1=(--source-ip "$SRC1")
-[ -n "${SRC2:-}" ] && SRCARGS2=(--source-ip "$SRC2")
+# Contiguous CPU slices; extra CPUs (NPROC % SHARDS) go to the first shards.
+SHARD_CPUSET=(); SHARD_RATE=(); SHARD_PORTRANGE=(); SHARD_SRC=()
+_cpu_next=0
+for (( _i=1; _i<=SHARDS; _i++ )); do
+    _cnt=$(( NPROC / SHARDS + (_i <= NPROC % SHARDS ? 1 : 0) ))
+    [ "$_cnt" -lt 1 ] && _cnt=1
+    _start=$_cpu_next
+    _end=$(( _start + _cnt - 1 ))
+    _cpu_next=$(( _end + 1 ))
+    if [ "$_start" -eq "$_end" ]; then
+        SHARD_CPUSET[$_i]="$_start"
+    else
+        SHARD_CPUSET[$_i]="$_start-$_end"
+    fi
+done
+
+# Split the total rate across shards; each gets at least 1 pps.
+_rate_base=$(( RATE / SHARDS ))
+_rate_rem=$(( RATE % SHARDS ))
+for (( _i=1; _i<=SHARDS; _i++ )); do
+    _r=$(( _rate_base + (_i <= _rate_rem ? 1 : 0) ))
+    [ "$_r" -lt 1 ] && _r=1
+    SHARD_RATE[$_i]="$_r"
+done
+
+# Disjoint power-of-two source-port blocks inside 16384-49151 (32768
+# ports). masscan requires the --adapter-port range size to be a power of
+# two: 2 shards -> 16384 ports each, 4 -> 8192, 8 -> 4096, 64 -> 512.
+# Unique source-port blocks demultiplex responses between shards.
+_port_start=16384
+_port_pool=32768
+_port_block=$_port_pool
+while [ $(( _port_block * SHARDS )) -gt "$_port_pool" ]; do
+    _port_block=$(( _port_block / 2 ))
+done
+[ "$_port_block" -lt 1 ] && _port_block=1
+for (( _i=1; _i<=SHARDS; _i++ )); do
+    _pfirst=$(( _port_start + (_i - 1) * _port_block ))
+    _plast=$(( _pfirst + _port_block - 1 ))
+    SHARD_PORTRANGE[$_i]="${_pfirst}-${_plast}"
+done
+
+# Per-shard source IPs: SRC1..SRC<N> (SRC1/SRC2 keep working as before).
+for (( _i=1; _i<=SHARDS; _i++ )); do
+    _srcvar="SRC${_i}"
+    SHARD_SRC[$_i]="${!_srcvar:-}"
+done
+
+_PIN=()
+command -v taskset >/dev/null 2>&1 && _PIN=(taskset -c)
+
+# masscan picks a fresh random seed per process when --seed is omitted;
+# shards with different seeds do NOT partition the range (each walks its
+# own permutation, so targets are missed and rescanned). Generate one
+# shared seed for all shards unless the user already passed --seed.
+SCAN_HAS_SEED=0
+for _tok in "$@"; do
+    case "$_tok" in
+        --seed|--seed=*) SCAN_HAS_SEED=1 ;;
+    esac
+done
+SEEDARGS=()
+if [ "$SHARDS" -gt 1 ] && [ "$SCAN_HAS_SEED" = 0 ]; then
+    _seed=""
+    if [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
+        _seed="$(od -An -N4 -tu4 /dev/urandom 2>/dev/null | tr -dc '0-9')" || _seed=""
+    fi
+    case "$_seed" in ''|*[!0-9]*) _seed="" ;; esac
+    if [ -z "$_seed" ]; then
+        _seed=$(( ( $(date +%s 2>/dev/null || echo 0) ^ ($$ * 2654435761) ^ RANDOM ) & 2147483647 ))
+    fi
+    if [ -z "$_seed" ] || [ "$_seed" = "0" ]; then _seed=1; fi
+    SEEDARGS=(--seed "$_seed")
+fi
 
 # --- total probe count (for progress bar / ETA; approximate) ------------
 human() {
@@ -558,8 +674,13 @@ IFACE_DET="${IFACE_DET:-eth0}"
 tx_now() { ip -s link show dev "$IFACE_DET" 2>/dev/null | awk '/TX:/{getline; print $2; exit}'; }
 TX_START="$(tx_now)" || true
 
-echo "[+] shard 1/2: cpus=$C1 rate=$RATE1 src-ports=16384-32767 -> ${PREFIX}.shard1.lst"
-echo "[+] shard 2/2: cpus=$C2 rate=$RATE2 src-ports=32768-49151 -> ${PREFIX}.shard2.lst"
+echo "[+] detected $NPROC CPU(s) -> $SHARDS shard(s)${_SHARD_OVERRIDE_NOTE}: each shard is one masscan process (TX+RX) pinned to its own CPU set"
+for (( _i=1; _i<=SHARDS; _i++ )); do
+    echo "[+] shard $_i/$SHARDS: cpus=${SHARD_CPUSET[$_i]} rate=${SHARD_RATE[$_i]} src-ports=${SHARD_PORTRANGE[$_i]} -> ${PREFIX}.shard${_i}.lst"
+done
+if [ "${#SEEDARGS[@]}" -gt 0 ]; then
+    echo "[+] shared seed ${SEEDARGS[1]} for all shards (same permutation => disjoint coverage)"
+fi
 if [ -n "${TOTAL_PROBES:-}" ] && [ "${TOTAL_PROBES:-0}" != "0" ]; then
     echo "[+] total probes: $(human "$TOTAL_PROBES") unique pairs ($TOTAL_IPS IPs x $TOTAL_PORTS ports) x $((EFF_RETRIES + 1)) attempts (retries=$EFF_RETRIES) = $(human "$TOTAL_WIRE") packets on wire -- progress/ETA in monitor below"
 fi
@@ -575,6 +696,7 @@ if [ -z "${MASSCAN_NO_TXRING:-}" ] && grep -lq "TX ring disabled" -- *.shards.lo
 fi
 : > "${PREFIX}.lst" 2>/dev/null || true        # live-merged results start clean
 : > "${PREFIX}.shards.log" 2>/dev/null || true # shard chatter goes here; terminal stays clean
+rm -f "${PREFIX}".shard*.lst 2>/dev/null || true # stale shard outputs from a previous run
 
 if [ ! -x "$BIN" ] && ! command -v "$BIN" >/dev/null 2>&1; then
     echo "[-] masscan binary not found or not executable: $BIN" >&2
@@ -605,9 +727,17 @@ write_state() { # $1=sent-so-far $2=found-so-far; atomic via tmp+mv
     } > "$STATE_FILE.tmp" 2>/dev/null && mv "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null
 }
 do_merge() { # sorted-union merge of shard outputs (+ seed on resume)
-    _mi=("${PREFIX}.shard1.lst" "${PREFIX}.shard2.lst")
+    local _mi=() _i _f
     if [ -n "${SEED_FILE:-}" ] && [ -f "$SEED_FILE" ]; then
-        _mi=("$SEED_FILE" "${_mi[@]}")
+        _mi+=("$SEED_FILE")
+    fi
+    for (( _i=1; _i<=SHARDS; _i++ )); do
+        _f="${PREFIX}.shard${_i}.lst"
+        [ -f "$_f" ] && _mi+=("$_f")
+    done
+    if [ "${#_mi[@]}" -eq 0 ]; then
+        : > "${PREFIX}.lst" 2>/dev/null || true
+        return 0
     fi
     sort -u "${_mi[@]}" > "${PREFIX}.lst" 2>/dev/null || true
 }
@@ -616,9 +746,12 @@ handle_interrupt() { # Ctrl+C / SIGTERM: stop shards, save partials, keep state
     trap - INT TERM
     echo ""
     echo "[-] interrupted -- stopping shards and saving partial results..."
-    kill "${PID1:-}" "${PID2:-}" 2>/dev/null || true
-    [ -n "${PID1:-}" ] && wait "$PID1" 2>/dev/null
-    [ -n "${PID2:-}" ] && wait "$PID2" 2>/dev/null
+    for (( _int_i=1; _int_i<=SHARDS; _int_i++ )); do
+        [ -n "${PIDS[$_int_i]:-}" ] && kill "${PIDS[$_int_i]}" 2>/dev/null || true
+    done
+    for (( _int_i=1; _int_i<=SHARDS; _int_i++ )); do
+        [ -n "${PIDS[$_int_i]:-}" ] && wait "${PIDS[$_int_i]}" 2>/dev/null
+    done
     [ -n "${MONITOR_PID:-}" ] && kill "$MONITOR_PID" 2>/dev/null
     rm -f "${PREFIX}.chunk.tmp" 2>/dev/null || true
     do_merge
@@ -629,22 +762,30 @@ handle_interrupt() { # Ctrl+C / SIGTERM: stop shards, save partials, keep state
 STATE_STARTED="$(date +%s)"
 write_state "$RESUME_SENT" 0 || true
 
-$TASKSET $C1 "$BIN" \
-    --shard 1/2 --rate "$RATE1" --adapter-port 16384-32767 \
-    --retries "$EFF_RETRIES" --output-format list \
-    --output-filename "${PREFIX}.shard1.lst" \
-    "${SRCARGS1[@]}" "$@" >> "${PREFIX}.shards.log" 2>&1 &
-PID1=$!
-
-$TASKSET $C2 "$BIN" \
-    --shard 2/2 --rate "$RATE2" --adapter-port 32768-49151 \
-    --retries "$EFF_RETRIES" --output-format list \
-    --output-filename "${PREFIX}.shard2.lst" \
-    "${SRCARGS2[@]}" "$@" >> "${PREFIX}.shards.log" 2>&1 &
-PID2=$!
-echo "[+] shards started (pids $PID1, $PID2); shard output: ${PREFIX}.shards.log"
+PIDS=()
+for (( _i=1; _i<=SHARDS; _i++ )); do
+    _src_args=()
+    [ -n "${SHARD_SRC[$_i]:-}" ] && _src_args=(--source-ip "${SHARD_SRC[$_i]}")
+    _pin=()
+    if [ "${#_PIN[@]}" -gt 0 ]; then
+        _pin=("${_PIN[@]}" "${SHARD_CPUSET[$_i]}")
+    fi
+    "${_pin[@]}" "$BIN" \
+        --shard "${_i}/${SHARDS}" --rate "${SHARD_RATE[$_i]}" \
+        --adapter-port "${SHARD_PORTRANGE[$_i]}" \
+        "${SEEDARGS[@]}" \
+        --retries "$EFF_RETRIES" --output-format list \
+        --output-filename "${PREFIX}.shard${_i}.lst" \
+        "${_src_args[@]}" "$@" >> "${PREFIX}.shards.log" 2>&1 &
+    PIDS[$_i]=$!
+done
+echo "[+] shards started (pids ${PIDS[*]}); shard output: ${PREFIX}.shards.log"
 sleep 2
-if shard_dead "$PID1" || shard_dead "$PID2"; then
+_died_early=0
+for (( _i=1; _i<=SHARDS; _i++ )); do
+    if shard_dead "${PIDS[$_i]}"; then _died_early=1; fi
+done
+if [ "$_died_early" = 1 ]; then
     echo "[-] a shard exited immediately -- last lines of ${PREFIX}.shards.log:" >&2
     tail -n 15 "${PREFIX}.shards.log" 2>/dev/null || true
 fi
@@ -654,41 +795,45 @@ fi
 # probes from the counter delta since launch), instantaneous and
 # smoothed-mean pps, live found count, and ETA from the mean rate.
 # Also streams new shard results into ${PREFIX}.lst during the scan
-# (finally replaced by a sorted unique merge when both shards finish).
+# (finally replaced by a sorted unique merge when all shards finish).
 (
     set +e   # monitor must never die on a failed sample or append
     prev="$(tx_now)"; prevns="$(date +%s%N)"
-    off1=0; off2=0; seen=0
+    seen=0
     CHUNK="${PREFIX}.chunk.tmp"
     tx0="${TX_START:-}"; mean_rate=0; total="${TOTAL_WIRE:-0}"; resume_sent="${RESUME_SENT:-0}"; total=$(( total + resume_sent ))
-    dead1=0; dead2=0; prev_dsent=0; hist=()
-    while kill -0 "$PID1" 2>/dev/null || kill -0 "$PID2" 2>/dev/null; do
-        if [ "$dead1" = 0 ] && shard_dead "$PID1"; then
-            dead1=1; echo "[-] shard 1 exited early -- other shard continues; found results are kept and resume state is saved"
-        fi
-        if [ "$dead2" = 0 ] && shard_dead "$PID2"; then
-            dead2=1; echo "[-] shard 2 exited early -- other shard continues; found results are kept and resume state is saved"
-        fi
+    prev_dsent=0; hist=()
+    off=(); dead=()
+    for (( _mi=1; _mi<=SHARDS; _mi++ )); do off[$_mi]=0; dead[$_mi]=0; done
+    any_alive() {
+        local _ai
+        for (( _ai=1; _ai<=SHARDS; _ai++ )); do
+            kill -0 "${PIDS[$_ai]}" 2>/dev/null && return 0
+        done
+        return 1
+    }
+    while any_alive; do
+        for (( _mi=1; _mi<=SHARDS; _mi++ )); do
+            if [ "${dead[$_mi]}" = 0 ] && shard_dead "${PIDS[$_mi]}"; then
+                dead[$_mi]=1
+                echo "[-] shard ${_mi} exited early -- other shards continue; found results are kept and resume state is saved"
+            fi
+        done
         sleep 2
         # append any new shard output to the merged file (live results)
-        if [ -f "${PREFIX}.shard1.lst" ]; then
-            sz1="$(stat -c%s "${PREFIX}.shard1.lst" 2>/dev/null || echo 0)"
-            if [ "$sz1" -gt "$off1" ]; then
-                tail -c "+$((off1 + 1))" "${PREFIX}.shard1.lst" > "$CHUNK" 2>/dev/null || true
-                cat "$CHUNK" >> "${PREFIX}.lst" 2>/dev/null || true
-                seen=$(( seen + $(wc -l < "$CHUNK" 2>/dev/null || echo 0) ))
-                off1="$sz1"
+        for (( _mi=1; _mi<=SHARDS; _mi++ )); do
+            _sf="${PREFIX}.shard${_mi}.lst"
+            if [ -f "$_sf" ]; then
+                sz="$(stat -c%s "$_sf" 2>/dev/null || echo 0)"
+                sz="${sz:-0}"
+                if [ "$sz" -gt "${off[$_mi]:-0}" ]; then
+                    tail -c "+$(( ${off[$_mi]:-0} + 1 ))" "$_sf" > "$CHUNK" 2>/dev/null || true
+                    cat "$CHUNK" >> "${PREFIX}.lst" 2>/dev/null || true
+                    seen=$(( seen + $(wc -l < "$CHUNK" 2>/dev/null || echo 0) ))
+                    off[$_mi]="$sz"
+                fi
             fi
-        fi
-        if [ -f "${PREFIX}.shard2.lst" ]; then
-            sz2="$(stat -c%s "${PREFIX}.shard2.lst" 2>/dev/null || echo 0)"
-            if [ "$sz2" -gt "$off2" ]; then
-                tail -c "+$((off2 + 1))" "${PREFIX}.shard2.lst" > "$CHUNK" 2>/dev/null || true
-                cat "$CHUNK" >> "${PREFIX}.lst" 2>/dev/null || true
-                seen=$(( seen + $(wc -l < "$CHUNK" 2>/dev/null || echo 0) ))
-                off2="$sz2"
-            fi
-        fi
+        done
         cur="$(tx_now)"; ns="$(date +%s%N)"
         dt=$(( (ns - prevns) / 1000000000 ))
         if [ -n "${cur:-}" ] && [ -n "${prev:-}" ] && [ "$dt" -ge 1 ]; then
@@ -717,7 +862,7 @@ fi
             # Falls back to the NIC-based sent when no status is parseable.
             dsent="$sent"; mpct=""
             if [ -f "${PREFIX}.shards.log" ]; then
-                mpct="$(tail -c 65536 "${PREFIX}.shards.log" 2>/dev/null | tr '\r' '\n' | grep -oE '[0-9]+\.[0-9]+% done' | tail -n 2 | sed 's/% done//' | awk '{s+=$1; n++} END{if(n>0) printf "%.2f", s/n}')" || mpct=""
+                mpct="$(tail -c 65536 "${PREFIX}.shards.log" 2>/dev/null | tr '\r' '\n' | grep -oE '[0-9]+\.[0-9]+% done' | tail -n "$SHARDS" | sed 's/% done//' | awk '{s+=$1; n++} END{if(n>0) printf "%.2f", s/n}')" || mpct=""
             fi
             case "$mpct" in ''|*[!0-9.]*) mpct="" ;; esac
             if [ -n "$mpct" ] && [ -n "${TOTAL_WIRE:-0}" ] && [ "${TOTAL_WIRE:-0}" != "0" ]; then
@@ -753,8 +898,13 @@ fi
 MONITOR_PID=$!
 trap handle_interrupt INT TERM
 
-RC1=0; wait "$PID1" || RC1=$?
-RC2=0; wait "$PID2" || RC2=$?
+RC=(); _all_ok=1; _rcs=""
+for (( _i=1; _i<=SHARDS; _i++ )); do
+    _rc=0; wait "${PIDS[$_i]}" || _rc=$?
+    RC[$_i]="$_rc"
+    [ "$_rc" = "0" ] || _all_ok=0
+    _rcs+="${_rcs:+ }shard${_i}=${_rc}"
+done
 kill "$MONITOR_PID" 2>/dev/null || true
 rm -f "${PREFIX}.chunk.tmp" 2>/dev/null || true
 
@@ -763,8 +913,8 @@ if [ -s "${PREFIX}.shards.log" ]; then
     _hl="$(grep -iE 'fail|error|disabled|timed out|failed' "${PREFIX}.shards.log" 2>/dev/null | head -5)" || true
     [ -n "$_hl" ] && printf '%s\n' "$_hl"
 fi
-if [ "$RC1" != "0" ] || [ "$RC2" != "0" ]; then
-    echo "[-] shard(s) exited with error (rc1=$RC1 rc2=$RC2) -- last lines of ${PREFIX}.shards.log:" >&2
+if [ "$_all_ok" != "1" ]; then
+    echo "[-] shard(s) exited with error ($_rcs) -- last lines of ${PREFIX}.shards.log:" >&2
     tail -n 15 "${PREFIX}.shards.log" 2>/dev/null || true
 fi
 echo "[+] shard log (full): ${PREFIX}.shards.log"
@@ -772,10 +922,10 @@ echo "[+] shard log (full): ${PREFIX}.shards.log"
 # Shards cover disjoint targets; a sorted union is a valid result file.
 # (On resume, previous partial results are merged in from the seed file.)
 do_merge
-if [ "$RC1" = "0" ] && [ "$RC2" = "0" ]; then
+if [ "$_all_ok" = "1" ]; then
     rm -f "$STATE_FILE" "$STATE_FILE.tmp" "${SEED_FILE:-/nonexistent}" 2>/dev/null || true
     echo "[+] scan finished normally -- resume state cleared"
 else
     echo "[+] scan did not finish normally -- resume state kept (run again and choose to continue)"
 fi
-echo "[+] done (rc1=$RC1 rc2=$RC2): $(wc -l < "${PREFIX}.lst" 2>/dev/null || echo 0) unique results in ${PREFIX}.lst"
+echo "[+] done ($_rcs): $(wc -l < "${PREFIX}.lst" 2>/dev/null || echo 0) unique results in ${PREFIX}.lst"
