@@ -4,7 +4,12 @@
     This uses both "libpcap" on systems, but on Linux, we try to use the
     basic raw sockets, bypassing libpcap for better performance.
 */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* sendmmsg(), struct mmsghdr */
+#endif
+
 #include "rawsock.h"
+#include "txbatch.h"
 #include "templ-pkt.h"
 #include "util-logger.h"
 #include "main-ptrace.h"
@@ -48,6 +53,7 @@ static int is_pcap_file = 0;
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #endif
 
 #else
@@ -261,6 +267,253 @@ adapter_from_index(unsigned index)
 }
 
 /***************************************************************************
+ * AF_PACKET sendmmsg TX BATCH (Linux)
+ *
+ * Used when the mmap TX ring is unavailable or disabled. This is the
+ * NORMAL kernel packet-send path, not PACKET_TX_RING: prepared Ethernet
+ * frames are copied into a bounded batch and handed to sendmmsg() in one
+ * syscall on a TX-only packet socket (it receives nothing).
+ * Unlike the TX ring, a failed/partial send is reported to userspace, so
+ * the batch can retry the unsent suffix and then pass it to libpcap.
+ * No packet is discarded by this path.
+ *
+ * The batching/partial-send policy lives in platform-neutral txbatch.c
+ * and is unit-tested directly; this file only supplies the Linux socket,
+ * sendmmsg() and libpcap fallback callbacks. Single-producer: masscan's
+ * TX thread owns this adapter; RX-thread packets are queued to it.
+ * Set MASSCAN_NO_TXBATCH=1 to disable this path completely.
+ * Optional: MASSCAN_TXBATCH_QDISC_BYPASS=1 requests PACKET_QDISC_BYPASS.
+ ***************************************************************************/
+#if defined(__linux__)
+#define TXBATCH_PACKET_COUNT 256
+#define TXBATCH_PACKET_SIZE 2048
+
+static int
+rawsock_txbatch_send_packets(
+    void *v_adapter,
+    const struct txbatch_packet *packets,
+    unsigned count,
+    int *error)
+{
+    struct Adapter *adapter = (struct Adapter *)v_adapter;
+    struct iovec *iov = (struct iovec *)adapter->tx_batch_iov;
+    struct mmsghdr *msgs = (struct mmsghdr *)adapter->tx_batch_msgs;
+    struct sockaddr_ll dst;
+    unsigned i;
+    int n;
+
+    if (adapter->tx_batch_fd < 0) {
+        if (error != NULL)
+            *error = EBADF;
+        return -1;
+    }
+
+    memset(&dst, 0, sizeof(dst));
+    dst.sll_family = AF_PACKET;
+    dst.sll_protocol = htons(adapter->tx_protocol);
+    dst.sll_ifindex = adapter->tx_ifindex;
+
+    for (i = 0; i < count; i++) {
+        iov[i].iov_base = (void *)packets[i].data;
+        iov[i].iov_len = packets[i].length;
+        memset(&msgs[i].msg_hdr, 0, sizeof(msgs[i].msg_hdr));
+        msgs[i].msg_hdr.msg_name = &dst;
+        msgs[i].msg_hdr.msg_namelen = sizeof(dst);
+        msgs[i].msg_hdr.msg_iov = &iov[i];
+        msgs[i].msg_hdr.msg_iovlen = 1;
+        msgs[i].msg_len = 0;
+    }
+
+    n = (int)sendmmsg(adapter->tx_batch_fd, msgs, count, 0);
+    if (n < 0) {
+        if (error != NULL)
+            *error = errno;
+        return -1;
+    }
+    return n;
+}
+
+static void
+rawsock_txbatch_fallback(
+    void *v_adapter,
+    const unsigned char *data,
+    unsigned length)
+{
+    struct Adapter *adapter = (struct Adapter *)v_adapter;
+
+    if (adapter->pcap != NULL)
+        (void)PCAP.sendpacket(adapter->pcap, data, (int)length);
+}
+
+static void
+rawsock_txbatch_notify(
+    void *v_adapter,
+    int event,
+    unsigned sent,
+    unsigned total,
+    int error)
+{
+    struct Adapter *adapter = (struct Adapter *)v_adapter;
+
+    if (event == TXBATCH_EVENT_FALLBACK) {
+        LOG(0, "[-] if(%s): AF_PACKET sendmmsg accepted %u/%u packets: %s; sending the unsent packets via libpcap TX\n",
+            adapter->tx_ifname, sent, total, strerror(error));
+    } else if (event == TXBATCH_EVENT_DISABLED) {
+        LOG(0, "[-] if(%s): AF_PACKET sendmmsg TX disabled after repeated failures; using libpcap TX\n",
+            adapter->tx_ifname);
+    }
+}
+
+static void
+rawsock_txbatch_close(struct Adapter *adapter)
+{
+    if (adapter->tx_batch != NULL) {
+        /* Never discard packets still queued during an orderly close. */
+        if (!txbatch_is_disabled(adapter->tx_batch)
+                && txbatch_pending(adapter->tx_batch) > 0)
+            (void)txbatch_flush(adapter->tx_batch);
+        txbatch_destroy(adapter->tx_batch);
+        adapter->tx_batch = NULL;
+    }
+    if (adapter->tx_batch_fd >= 0) {
+        close(adapter->tx_batch_fd);
+        adapter->tx_batch_fd = -1;
+    }
+    free(adapter->tx_batch_iov);
+    adapter->tx_batch_iov = NULL;
+    free(adapter->tx_batch_msgs);
+    adapter->tx_batch_msgs = NULL;
+}
+
+static int
+rawsock_txbatch_open(struct Adapter *adapter, const char *ifname)
+{
+    int fd;
+    const int protocol = ETH_P_ALL;
+    unsigned ifindex;
+    struct iovec *iov = NULL;
+    struct mmsghdr *msgs = NULL;
+    int qdisc_bypass = 0;
+
+    if (adapter == NULL)
+        return 0;
+    if (adapter->tx_batch != NULL)
+        return 1;
+    if (ifname == NULL || ifname[0] == '\0')
+        return 0;
+    /* masscan builds complete Ethernet frames for this path. Do not try to
+     * reinterpret them for tunnels/loopback/raw-IP link types; libpcap
+     * already knows the correct framing there. */
+    if (adapter->link_type != 1) {
+        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX supports Ethernet only (link type %d); using libpcap TX\n",
+            ifname, adapter->link_type);
+        return 0;
+    }
+    if (getenv("MASSCAN_NO_TXBATCH") != NULL) {
+        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX disabled by MASSCAN_NO_TXBATCH\n", ifname);
+        return 0;
+    }
+
+    ifindex = if_nametoindex(ifname);
+    if (ifindex == 0) {
+        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX: no ifindex, using libpcap TX\n", ifname);
+        return 0;
+    }
+
+    /* Protocol 0 makes this a TX-only packet socket: it receives no copies
+     * of outgoing probes or incoming replies. Each sendmmsg() message
+     * carries its own sockaddr_ll with the protocol and ifindex, so no
+     * bind() is needed and the interface is selected per message. */
+    fd = socket(AF_PACKET, SOCK_RAW, 0);
+    if (fd < 0) {
+        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX: socket() failed: %s, using libpcap TX\n",
+            ifname, strerror(errno));
+        return 0;
+    }
+
+    /* Off by default: PACKET_QDISC_BYPASS is an opt-in performance knob
+     * until it has been A/B tested on the target kernel/NIC. */
+    if (getenv("MASSCAN_TXBATCH_QDISC_BYPASS") != NULL) {
+        int one = 1;
+        if (setsockopt(fd, SOL_PACKET, PACKET_QDISC_BYPASS,
+                       &one, sizeof(one)) == 0) {
+            qdisc_bypass = 1;
+        } else {
+            LOG(1, "[-] if(%s): PACKET_QDISC_BYPASS failed: %s (continuing without bypass)\n",
+                ifname, strerror(errno));
+        }
+    }
+
+    iov = (struct iovec *)calloc(TXBATCH_PACKET_COUNT, sizeof(*iov));
+    msgs = (struct mmsghdr *)calloc(TXBATCH_PACKET_COUNT, sizeof(*msgs));
+    if (iov == NULL || msgs == NULL) {
+        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX: allocation failed, using libpcap TX\n",
+            ifname);
+        free(iov);
+        free(msgs);
+        close(fd);
+        return 0;
+    }
+
+    adapter->tx_batch = txbatch_create(
+        TXBATCH_PACKET_COUNT, TXBATCH_PACKET_SIZE,
+        rawsock_txbatch_send_packets,
+        rawsock_txbatch_fallback,
+        rawsock_txbatch_notify,
+        adapter);
+    if (adapter->tx_batch == NULL) {
+        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX: batch allocation failed, using libpcap TX\n",
+            ifname);
+        free(iov);
+        free(msgs);
+        close(fd);
+        return 0;
+    }
+
+    adapter->tx_batch_iov = iov;
+    adapter->tx_batch_msgs = msgs;
+    adapter->tx_batch_fd = fd;
+    adapter->tx_ifindex = (int)ifindex;
+    adapter->tx_protocol = (unsigned short)protocol;
+
+    LOG(1, "[+] if(%s): AF_PACKET sendmmsg TX active (%u packets x %u bytes, qdisc bypass %s)\n",
+        ifname, TXBATCH_PACKET_COUNT, TXBATCH_PACKET_SIZE,
+        qdisc_bypass ? "on" : "off");
+    return 1;
+}
+
+/* Return 1 if the batch accepted responsibility for this packet, 0 to let
+ * the caller send it via libpcap (oversize/zero length or batch disabled). */
+static int
+rawsock_txbatch_send(
+    struct Adapter *adapter,
+    const unsigned char *packet,
+    unsigned length,
+    unsigned flush)
+{
+    int handled;
+
+    if (adapter->tx_batch == NULL)
+        return 0;
+
+    handled = txbatch_enqueue(adapter->tx_batch, packet, length, flush);
+    if (txbatch_is_disabled(adapter->tx_batch))
+        rawsock_txbatch_close(adapter);
+    return handled;
+}
+
+static void
+rawsock_txbatch_flush_pending(struct Adapter *adapter)
+{
+    if (adapter->tx_batch == NULL)
+        return;
+    (void)txbatch_flush(adapter->tx_batch);
+    if (txbatch_is_disabled(adapter->tx_batch))
+        rawsock_txbatch_close(adapter);
+}
+#endif /* __linux__ */
+
+/***************************************************************************
  * AF_PACKET TX RING (Linux)
  *
  * Bypasses the per-packet sendto() syscall in libpcap's pcap_sendpacket()
@@ -269,12 +522,32 @@ adapter_from_index(unsigned index)
  * (the TX thread; RX-thread packets are queued through it), matching the
  * ring's single-producer design.
  *
- * Any failure during setup simply leaves the ring disabled and transmit
- * falls back to libpcap. Set MASSCAN_NO_TXRING=1 to disable it outright.
+ * Any failure during setup or at runtime leaves the ring disabled and
+ * transmit falls back to the AF_PACKET sendmmsg batch (or libpcap if that
+ * cannot be opened). Set MASSCAN_NO_TXRING=1 to disable the ring outright.
  ***************************************************************************/
 #if defined(__linux__)
 #define TXRING_FRAME_SIZE 2048
 #define TXRING_FRAME_COUNT 16384 /* 32 MiB ring */
+
+static void
+rawsock_txring_release(struct Adapter *adapter)
+{
+    if (adapter->tx_ring != NULL) {
+        munmap(adapter->tx_ring,
+               (size_t)TXRING_FRAME_SIZE * TXRING_FRAME_COUNT);
+        adapter->tx_ring = NULL;
+    }
+    adapter->tx_ring_frames = NULL;
+    if (adapter->tx_fd >= 0) {
+        close(adapter->tx_fd);
+        adapter->tx_fd = -1;
+    }
+    adapter->tx_queued = 0;
+    adapter->tx_frame_idx = 0;
+    adapter->tx_frame_nr = 0;
+    adapter->tx_submit_fails = 0;
+}
 
 static int
 rawsock_txring_submit(struct Adapter *adapter)
@@ -300,12 +573,12 @@ rawsock_txring_submit(struct Adapter *adapter)
         }
         if (adapter->tx_submit_fails >= 3) {
             /* Ring is not accepting packets on this kernel/NIC combo:
-             * disable it and let transmit fall back to libpcap. */
-            LOG(1, "[-] if: AF_PACKET TX ring disabled (repeated submit failures), using libpcap TX\n");
-            close(adapter->tx_fd);
-            adapter->tx_fd = -1;
-            adapter->tx_ring = NULL;
-            adapter->tx_queued = 0;
+             * disable it and switch to the normal AF_PACKET sendmmsg path
+             * (or libpcap if that cannot be opened). */
+            LOG(1, "[-] if: AF_PACKET TX ring disabled (repeated submit failures); switching to fallback TX\n");
+            rawsock_txring_release(adapter);
+            if (!rawsock_txbatch_open(adapter, adapter->tx_ifname))
+                LOG(1, "[-] if: AF_PACKET TX ring disabled; using libpcap TX\n");
             return 0;
         }
         return 0;
@@ -333,7 +606,7 @@ rawsock_txring_open(struct Adapter *adapter, const char *ifname)
 
     ifindex = if_nametoindex(ifname);
     if (ifindex == 0) {
-        LOG(1, "[-] if(%s): AF_PACKET TX ring: no ifindex, using libpcap TX\n", ifname);
+        LOG(1, "[-] if(%s): AF_PACKET TX ring: no ifindex, trying fallback TX\n", ifname);
         return 0;
     }
 
@@ -341,7 +614,7 @@ rawsock_txring_open(struct Adapter *adapter, const char *ifname)
                 is_ethernet ? SOCK_RAW : SOCK_DGRAM,
                 htons(is_ethernet ? ETH_P_ALL : ETH_P_IP));
     if (fd < 0) {
-        LOG(1, "[-] if(%s): AF_PACKET TX ring: socket() failed: %s, using libpcap TX\n",
+        LOG(1, "[-] if(%s): AF_PACKET TX ring: socket() failed: %s, trying fallback TX\n",
             ifname, strerror(errno));
         return 0;
     }
@@ -354,7 +627,7 @@ rawsock_txring_open(struct Adapter *adapter, const char *ifname)
     {
         int version = TPACKET_V2;
         if (setsockopt(fd, SOL_PACKET, PACKET_VERSION, &version, sizeof(version)) != 0) {
-            LOG(1, "[-] if(%s): AF_PACKET TX ring: PACKET_VERSION V2 failed: %s, using libpcap TX\n",
+            LOG(1, "[-] if(%s): AF_PACKET TX ring: PACKET_VERSION V2 failed: %s, trying fallback TX\n",
                 ifname, strerror(errno));
             close(fd);
             return 0;
@@ -367,7 +640,7 @@ rawsock_txring_open(struct Adapter *adapter, const char *ifname)
     req.tp_frame_size = TXRING_FRAME_SIZE;
     req.tp_frame_nr = TXRING_FRAME_COUNT;
     if (setsockopt(fd, SOL_PACKET, PACKET_TX_RING, &req, sizeof(req)) != 0) {
-        LOG(1, "[-] if(%s): AF_PACKET TX ring: PACKET_TX_RING failed: %s, using libpcap TX\n",
+        LOG(1, "[-] if(%s): AF_PACKET TX ring: PACKET_TX_RING failed: %s, trying fallback TX\n",
             ifname, strerror(errno));
         close(fd);
         return 0;
@@ -376,7 +649,7 @@ rawsock_txring_open(struct Adapter *adapter, const char *ifname)
     ring = mmap(NULL, req.tp_block_size, PROT_READ | PROT_WRITE,
                 MAP_SHARED, fd, 0);
     if (ring == MAP_FAILED) {
-        LOG(1, "[-] if(%s): AF_PACKET TX ring: mmap() failed: %s, using libpcap TX\n",
+        LOG(1, "[-] if(%s): AF_PACKET TX ring: mmap() failed: %s, trying fallback TX\n",
             ifname, strerror(errno));
         close(fd);
         return 0;
@@ -391,7 +664,7 @@ rawsock_txring_open(struct Adapter *adapter, const char *ifname)
     if (is_ethernet)
         sll.sll_hatype = htons(1); /* ARPHRD_ETHER */
     if (bind(fd, (struct sockaddr*)&sll, sizeof(sll)) != 0) {
-        LOG(1, "[-] if(%s): AF_PACKET TX ring: bind() failed: %s, using libpcap TX\n",
+        LOG(1, "[-] if(%s): AF_PACKET TX ring: bind() failed: %s, trying fallback TX\n",
             ifname, strerror(errno));
         munmap(ring, req.tp_block_size);
         close(fd);
@@ -446,6 +719,12 @@ rawsock_txring_send(struct Adapter *adapter,
             if (hdr->tp_status == TP_STATUS_AVAILABLE)
                 break;
             rawsock_txring_submit(adapter);
+            /* A submit failure may have disabled and unmapped the ring.
+             * Do not touch hdr/poll the old fd after that: fall back for
+             * this packet through the normal sendmmsg/libpcap path. */
+            if (adapter->tx_ring == NULL)
+                return 0;
+            pfd.fd = adapter->tx_fd;
             pfd.revents = 0;
             poll(&pfd, 1, 10);
         }
@@ -465,8 +744,14 @@ rawsock_txring_send(struct Adapter *adapter,
         adapter->tx_frame_idx = 0;
     adapter->tx_queued++;
 
-    if (flush || adapter->tx_queued >= 256)
+    if (flush || adapter->tx_queued >= 256) {
         rawsock_txring_submit(adapter);
+        /* The submit failure may have disabled/released the ring and
+         * opened the sendmmsg batch. Let the caller hand this trigger
+         * packet to the new fallback instead of dropping it. */
+        if (adapter->tx_ring == NULL)
+            return 0;
+    }
 
     return 1;
 }
@@ -474,22 +759,18 @@ rawsock_txring_send(struct Adapter *adapter,
 /* Disable the TX ring at runtime (used when the kernel silently drops
  * ring frames: submit succeeds but nothing reaches the wire, so ARP
  * times out). Returns 1 if a ring was active and is now disabled;
- * transmit transparently falls back to libpcap from here on. */
+ * transmit transparently falls back to sendmmsg/libpcap from here on. */
 int
 rawsock_disable_txring(struct Adapter *adapter)
 {
     if (adapter == NULL || adapter->tx_ring == NULL)
         return 0;
-    munmap(adapter->tx_ring,
-           (size_t)TXRING_FRAME_SIZE * TXRING_FRAME_COUNT);
-    adapter->tx_ring = NULL;
-    adapter->tx_ring_frames = NULL;
-    if (adapter->tx_fd >= 0) {
-        close(adapter->tx_fd);
-        adapter->tx_fd = -1;
-    }
-    adapter->tx_queued = 0;
-    adapter->tx_frame_idx = 0;
+
+    /* Stop the broken ring and immediately try the normal AF_PACKET
+     * sendmmsg path. If batch setup fails, transmit still falls back to
+     * libpcap. This is used by the ARP-timeout self-heal. */
+    rawsock_txring_release(adapter);
+    (void)rawsock_txbatch_open(adapter, adapter->tx_ifname);
     return 1;
 }
 #endif /* __linux__ */
@@ -515,6 +796,8 @@ rawsock_flush(struct Adapter *adapter)
 #if defined(__linux__)
     if (adapter->tx_ring != NULL)
         rawsock_txring_submit(adapter);
+    if (adapter->tx_batch != NULL)
+        rawsock_txbatch_flush_pending(adapter);
 #endif
     if (adapter->sendq) {
         PCAP.sendqueue_transmit(adapter->pcap, adapter->sendq, 0);
@@ -591,6 +874,14 @@ rawsock_send_packet(
         if (rawsock_txring_send(adapter, packet, length, flush) > 0)
             return 0;
         /* oversize/wedged packet: fall through to libpcap for this one */
+    }
+
+    /* AF_PACKET sendmmsg batch: normal send path, used while the TX ring
+     * is unavailable/disabled. Partial sends are retried by txbatch; if
+     * a packet cannot be handled here, fall through to libpcap. */
+    if (adapter->tx_batch != NULL) {
+        if (rawsock_txbatch_send(adapter, packet, length, flush) > 0)
+            return 0;
     }
 #endif
 
@@ -794,6 +1085,12 @@ rawsock_ignore_transmits(struct Adapter *adapter, const char *ifname)
 static void
 rawsock_close_adapter(struct Adapter *adapter)
 {
+#if defined(__linux__)
+    /* Close/fallback any pending batch while the pcap TX fallback is still
+     * open, then release the TX ring mapping/socket. */
+    rawsock_txbatch_close(adapter);
+    rawsock_txring_release(adapter);
+#endif
     if (adapter->ring) {
         PFRING.close(adapter->ring);
     }
@@ -868,6 +1165,8 @@ rawsock_init_adapter(const char *adapter_name,
     char errbuf[PCAP_ERRBUF_SIZE] = "pcap";
 
     adapter = CALLOC(1, sizeof(*adapter));
+    adapter->tx_fd = -1;
+    adapter->tx_batch_fd = -1;
     adapter->is_packet_trace = is_packet_trace;
     adapter->pt_start = 1.0 * pixie_gettime() / 1000000.0;
 
@@ -1135,13 +1434,17 @@ rawsock_init_adapter(const char *adapter_name,
     }
 
     /*----------------------------------------------------------------
-     * AF_PACKET TX RING (Linux): replaces per-packet pcap_sendpacket
-     * syscalls with a mmap'ed batch transmit ring. Failure anywhere
-     * leaves adapter->tx_ring NULL and transmit uses libpcap as before.
+     * AF_PACKET TX (Linux): prefer the mmap TX ring; if it is disabled,
+     * unavailable or fails to open, use the normal AF_PACKET sendmmsg
+     * batch path. If neither is active, transmit uses libpcap as before.
      *----------------------------------------------------------------*/
+    snprintf(adapter->tx_ifname, sizeof(adapter->tx_ifname), "%s", adapter_name);
 #if defined(__linux__)
-    if (!is_pcap_file && adapter->link_type != -1)
+    if (!is_pcap_file && adapter->link_type != -1) {
         rawsock_txring_open(adapter, adapter_name);
+        if (adapter->tx_ring == NULL)
+            (void)rawsock_txbatch_open(adapter, adapter_name);
+    }
 #endif
 
     /*----------------------------------------------------------------

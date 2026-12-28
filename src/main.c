@@ -360,7 +360,7 @@ infinite:
                         ip_them, port_them,
                         ip_me, port_me,
                         (unsigned)cookie,
-                        !batch_size, /* flush queue on last packet in batch */
+                        batch_size == 1, /* flush queue on last packet in batch */
                         &pkt_template
                         );
 
@@ -408,7 +408,7 @@ infinite:
                         ip_them, port_them,
                         ip_me, port_me,
                         (unsigned)cookie,
-                        !batch_size, /* flush queue on last packet in batch */
+                        batch_size == 1, /* flush queue on last packet in batch */
                         &pkt_template
                         );
             }

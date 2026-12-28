@@ -1,6 +1,8 @@
 #ifndef RAWSOCK_ADAPTER_H
 #define RAWSOCK_ADAPTER_H
 
+struct txbatch;
+
 struct Adapter
 {
     struct pcap *pcap;
@@ -23,6 +25,14 @@ struct Adapter
     unsigned tx_frame_nr;   /* number of frames in ring */
     unsigned tx_queued;     /* frames in SEND_REQUEST state */
     unsigned tx_submit_fails; /* consecutive submit failures (auto-fallback) */
+
+    /* Linux AF_PACKET sendmmsg TX batch. Used when the TX ring is not
+     * active; if it fails repeatedly, transmit falls back to libpcap. */
+    struct txbatch *tx_batch; /* portable batch queue, or NULL */
+    void *tx_batch_iov;       /* struct iovec[tx_batch slots] */
+    void *tx_batch_msgs;      /* struct mmsghdr[tx_batch slots] */
+    int tx_batch_fd;          /* sendmmsg socket, -1 if none */
+    char tx_ifname[64];       /* interface name for runtime ring fallback */
 };
 
 

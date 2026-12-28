@@ -190,10 +190,11 @@ masscan_initialize_adapter(
                         && rawsock_disable_txring(masscan->nic[index].adapter)) {
                     /* Some kernel/NIC combinations silently drop every
                      * AF_PACKET TX-ring frame (submit succeeds, nothing
-                     * reaches the wire), so ARP times out even though
-                     * libpcap transmit works. The ring is now disabled;
-                     * retry the resolve once via libpcap TX. */
-                    LOG(0, "[-] if(%s): ARP timed out via AF_PACKET TX ring; TX ring disabled, retrying ARP via libpcap TX\n", ifname);
+                     * reaches the wire), so ARP times out even though the
+                     * normal send path works. The ring is now disabled and
+                     * transmit switched to sendmmsg batching (or libpcap if
+                     * that is unavailable); retry the resolve once. */
+                    LOG(0, "[-] if(%s): ARP timed out via AF_PACKET TX ring; TX ring disabled, retrying ARP via sendmmsg/libpcap TX\n", ifname);
                     stack_arp_resolve(
                             masscan->nic[index].adapter,
                             adapter_ip,
