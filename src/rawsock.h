@@ -111,8 +111,9 @@ void
 rawsock_flush(struct Adapter *adapter);
 
 /**
- * Disable the AF_PACKET TX ring at runtime (transparent libpcap
- * fallback). Returns 1 if a ring was active and is now disabled.
+ * Disable the AF_PACKET TX ring at runtime (transparent sendmmsg batch,
+ * then libpcap, fallback). Returns 1 if a ring was active and is now
+ * disabled.
  * Used to self-heal on kernels that silently drop TX-ring frames.
  */
 int

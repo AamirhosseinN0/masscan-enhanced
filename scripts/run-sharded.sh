@@ -745,15 +745,16 @@ fi
 if [ -n "${TOTAL_PROBES:-}" ] && [ "${TOTAL_PROBES:-0}" != "0" ]; then
     echo "[+] total probes: $(human "$TOTAL_PROBES") unique pairs ($TOTAL_IPS IPs x $TOTAL_PORTS ports) x $((EFF_RETRIES + 1)) attempts (retries=$EFF_RETRIES) = $(human "$TOTAL_WIRE") packets on wire -- progress/ETA in monitor below"
 fi
-# If a previous run on this machine already found the AF_PACKET TX ring
-# broken (kernel silently drops ring frames; masscan logs "TX ring
-# disabled" via its ARP self-heal or submit fallback), skip the ring
-# from the start: avoids the ~11s ARP timeout + self-heal detour on
-# every (re)start, which looks like a hang/death on long resumed scans.
-# Checked BEFORE the shards.log truncation below wipes the evidence.
-if [ -z "${MASSCAN_NO_TXRING:-}" ] && grep -lq "TX ring disabled" -- *.shards.log 2>/dev/null; then
+# The sendmmsg batch is the default TX path and never opens the ring, so
+# this auto-skip matters only when MASSCAN_TXRING=1 opted into the ring.
+# If a previous run found the ring broken (silently dropped ring frames;
+# masscan logs "TX ring disabled" via its ARP self-heal or submit
+# fallback), skip it from the start: avoids the ~11s ARP timeout +
+# self-heal detour on every restart. Checked BEFORE the shards.log
+# truncation below wipes the evidence.
+if [ -n "${MASSCAN_TXRING:-}" ] && [ -z "${MASSCAN_NO_TXRING:-}" ] && grep -lq "TX ring disabled" -- *.shards.log 2>/dev/null; then
     export MASSCAN_NO_TXRING=1
-    echo "[+] prior run shows the TX ring is broken on this kernel -- using libpcap TX directly (MASSCAN_NO_TXRING=1; no ARP timeout wait)"
+    echo "[+] prior run shows the opted-in TX ring is broken on this kernel -- using AF_PACKET sendmmsg TX directly (MASSCAN_NO_TXRING=1; no ARP timeout wait)"
 fi
 : > "${PREFIX}.lst" 2>/dev/null || true        # live-merged results start clean
 : > "${PREFIX}.shards.log" 2>/dev/null || true # shard chatter goes here; terminal stays clean

@@ -27,7 +27,7 @@ run your scans. Already inside a clone: `bash scripts/setup-vps.sh`.
 | File | Change |
 |---|---|
 | `Makefile` | Linux: `-O3 -march=native -mtune=native -DNDEBUG -flto` (was `-O2` generic, asserts on) |
-| `src/rawsock.c` + `src/stub-pcap.[ch]` | Snaplen 65536 → 2048 (RX drops >1514 B anyway); `pcap_set_buffer_size(128 MiB)` before activate (non-fatal if refused); **AF_PACKET TX ring** (TPACKET_V2, 16384×2048 B frames, `PACKET_QDISC_BYPASS`) replacing per-packet `pcap_sendpacket` syscalls. If the ring is unavailable/disabled or setup fails, Linux uses an AF_PACKET `sendmmsg()` TX batch (256 packets) on the normal kernel send path; partial sends are retried and unsent packets fall back to libpcap. If that is unavailable too, transmit uses libpcap. Escape hatches: `MASSCAN_NO_TXRING=1` (ring only), `MASSCAN_NO_TXBATCH=1` (batch only). The `--bpf` filter is now compiled and installed with libpcap (`pcap_compile`/`pcap_setfilter`); if filter setup fails, capture continues unfiltered rather than dropping an entire scan. |
+| `src/rawsock.c` + `src/stub-pcap.[ch]` | Snaplen 65536 → 2048 (RX drops >1514 B anyway); `pcap_set_buffer_size(128 MiB)` before activate (non-fatal if refused); **AF_PACKET `sendmmsg()` TX batching is the default Linux transmit path** (256 packets per syscall on the normal kernel send path; partial sends are retried and unsent packets fall back to libpcap). The **AF_PACKET TX ring** (TPACKET_V2, 16384×2048 B frames, `PACKET_QDISC_BYPASS`) remains available by opting in with `MASSCAN_TXRING=1`; if it is disabled, unavailable or fails, transmit uses the sendmmsg batch, then libpcap. `MASSCAN_NO_TXBATCH=1` disables batching and `MASSCAN_NO_TXRING=1` skips the ring. The `--bpf` filter is compiled and installed with libpcap (`pcap_compile`/`pcap_setfilter`); if filter setup fails, capture continues unfiltered rather than dropping an entire scan. |
 | `src/txbatch.[ch]` | Platform-neutral bounded TX batch: 256 x 2048-byte slots, copies each packet, flushes on explicit flush or full batch, retries partial `sendmmsg()` suffixes, sends only the unsent packets through libpcap, and disables batching after 3 consecutive failed batches. Unit-tested without raw sockets. |
 | `src/main.c` | TCP replies are checked against this shard's source-port range before the SYN-cookie SipHash is calculated. Non-TCP handlers keep their original order. The probe flush flag is now `batch_size == 1` (IPv4 and IPv6), so the last probe of each throttle batch is actually flushed; previously `!batch_size` was always false inside the loop. |
 | `src/pixie-threads.c` + `src/main.c` | CPU affinity actually enabled (was stubbed out; old code also pinned to `processor+1`, invalid on 4 cores). TX → even CPU, RX → odd CPU, taken modulo the process cpuset so `taskset` sharding works |
@@ -35,16 +35,19 @@ run your scans. Already inside a clone: `bash scripts/setup-vps.sh`.
 
 New: `scripts/build-vps.sh`, `scripts/vps-tune.sh`, `scripts/run-sharded.sh`.
 
-Linux TX order is **AF_PACKET TX ring -> AF_PACKET `sendmmsg()` batch ->
-libpcap**. `MASSCAN_NO_TXRING=1` skips only the ring, so the sendmmsg
-batch remains active on virtio hosts where the ring is broken.
-`MASSCAN_NO_TXBATCH=1` disables the batch as well.
+Linux TX defaults to **AF_PACKET `sendmmsg()` batch -> libpcap**; the TX
+ring is not opened unless requested. `MASSCAN_TXRING=1` opts into the
+mmap ring first, giving **AF_PACKET TX ring -> sendmmsg batch -> libpcap**.
+`MASSCAN_NO_TXBATCH=1` disables batching, after which the default falls
+to the ring if it can open; adding `MASSCAN_NO_TXRING=1` leaves libpcap.
+`MASSCAN_NO_TXRING=1` alone skips only the ring, so the sendmmsg batch
+remains active on virtio hosts where the ring is broken.
 `MASSCAN_TXBATCH_QDISC_BYPASS=1` opts into `PACKET_QDISC_BYPASS`; it is
-off by default until A/B tested on the target kernel/NIC. When the TX
-ring fails at runtime (ARP self-heal or repeated submit errors), masscan
-switches to the sendmmsg batch immediately; the next `run-sharded.sh` run
-skips the ring from the start because the prior log still records
-`TX ring disabled`.
+off by default until A/B tested on the target kernel/NIC. When an
+opted-in TX ring fails at runtime (ARP self-heal or repeated submit
+errors), masscan switches to the sendmmsg batch immediately; the next
+`run-sharded.sh` run with `MASSCAN_TXRING=1` skips the ring from the
+start because the prior log still records `TX ring disabled`.
 
 ## Step 1 — build ON the VPS (required: `-march=native`)
 
@@ -92,9 +95,11 @@ pins at 100% CPU but drops stay 0, you are CPU-bound (good — the
 optimizations raise this ceiling). If the rate plateaus far below CPU
 saturation, the provider/NIC is policing pps and no code helps further.
 
-On startup look for:
-`[+] if(eth0): AF_PACKET TX ring active` — if absent, it fell back to
-libpcap (check earlier log lines for the reason, or `MASSCAN_NO_TXRING`).
+On startup look for the active transmit path:
+`[+] if(eth0): AF_PACKET sendmmsg TX active (...)` is the default, or
+`[+] if(eth0): AF_PACKET TX ring active (...)` when `MASSCAN_TXRING=1`.
+If neither appears, transmit fell back to libpcap (check earlier log
+lines for the reason).
 
 ## Step 4 — golden accuracy test (do once, before trusting speed)
 
@@ -149,12 +154,14 @@ valid results. Filter compile/install failure also falls back to
 unfiltered capture (it is slower, not wrong). Every filter change must
 still pass the golden scan diff and zero-drop sweep below.
 
-**TX batching when the TX ring is off.** When the mmap TX ring is
-disabled or cannot be opened on an Ethernet interface, masscan opens a
-TX-only AF_PACKET `SOCK_RAW` socket (protocol 0, so it receives no packet
-copies) and uses `sendmmsg()` on the regular kernel send path, not
-`PACKET_TX_RING`. Non-Ethernet link types keep using libpcap framing.
-Prepared packets are copied into a 256 x 2048-byte batch. The batch is
+**TX batching on by default.** On Ethernet adapters, Linux transmit opens
+a TX-only AF_PACKET `SOCK_RAW` socket (protocol 0, so it receives no
+packet copies) and uses `sendmmsg()` on the regular kernel send path, not
+`PACKET_TX_RING`, without requiring any environment flag. The mmap TX
+ring is opt-in with `MASSCAN_TXRING=1`; if an opted-in ring is disabled,
+cannot be opened, or fails at runtime, masscan switches to this batch
+path. Non-Ethernet link types keep using libpcap framing. Prepared
+packets are copied into a 256 x 2048-byte batch. The batch is
 submitted at the existing flush points (last probe of each throttle
 batch, ARP/NDP immediate flush, stack transmit-queue flush, final flush)
 or when full. The probe loop's flush flag was corrected from
@@ -209,8 +216,8 @@ Scan time estimate: `time = addresses × ports × (retries+1) / rate + wait`.
 |---|---|
 | Optimized build + tuning only (1 process) | ~1.2–1.5× (more if the stock build was dropping on the small pcap buffer) |
 | + sharding (one process per CPU pair; 4 threads on 4 vCPU, 8 threads on 8 vCPU) | ~1.8–2.2× cumulative on 4 vCPU |
-| + AF_PACKET TX ring (included above; this is the ring's effect) | up to ~3× cumulative when CPU-bound |
-| + AF_PACKET sendmmsg TX batch (when the TX ring is off) | medium to large TX syscall/CPU savings; measure on the VPS |
+| + AF_PACKET TX ring (opt-in with `MASSCAN_TXRING=1`) | up to ~3× cumulative when CPU-bound |
+| + AF_PACKET sendmmsg TX batch (default Linux Ethernet TX path) | medium to large TX syscall/CPU savings; measure on the VPS |
 | If provider polices pps first | ~1.0–1.2× — nothing to gain, keep the accuracy anyway |
 
 Ceiling reminder: 60-byte probes ≈ 84 B on the wire incl. preamble/FCS,

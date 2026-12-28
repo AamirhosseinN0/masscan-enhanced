@@ -269,10 +269,12 @@ adapter_from_index(unsigned index)
 /***************************************************************************
  * AF_PACKET sendmmsg TX BATCH (Linux)
  *
- * Used when the mmap TX ring is unavailable or disabled. This is the
- * NORMAL kernel packet-send path, not PACKET_TX_RING: prepared Ethernet
- * frames are copied into a bounded batch and handed to sendmmsg() in one
- * syscall on a TX-only packet socket (it receives nothing).
+ * Default Linux transmit path for Ethernet adapters; also used when the
+ * opt-in mmap TX ring is disabled, unavailable, or fails at runtime. This
+ * is the NORMAL kernel packet-send path, not PACKET_TX_RING: prepared
+ * Ethernet frames are copied into a bounded batch and handed to
+ * sendmmsg() in one syscall on a TX-only packet socket (it receives
+ * nothing).
  * Unlike the TX ring, a failed/partial send is reported to userspace, so
  * the batch can retry the unsent suffix and then pass it to libpcap.
  * No packet is discarded by this path.
@@ -282,6 +284,8 @@ adapter_from_index(unsigned index)
  * sendmmsg() and libpcap fallback callbacks. Single-producer: masscan's
  * TX thread owns this adapter; RX-thread packets are queued to it.
  * Set MASSCAN_NO_TXBATCH=1 to disable this path completely.
+ * Set MASSCAN_TXRING=1 to prefer the mmap TX ring instead; the ring can
+ * also be skipped with MASSCAN_NO_TXRING=1.
  * Optional: MASSCAN_TXBATCH_QDISC_BYPASS=1 requests PACKET_QDISC_BYPASS.
  ***************************************************************************/
 #if defined(__linux__)
@@ -405,7 +409,7 @@ rawsock_txbatch_open(struct Adapter *adapter, const char *ifname)
      * reinterpret them for tunnels/loopback/raw-IP link types; libpcap
      * already knows the correct framing there. */
     if (adapter->link_type != 1) {
-        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX supports Ethernet only (link type %d); using libpcap TX\n",
+        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX supports Ethernet only (link type %d); trying fallback TX\n",
             ifname, adapter->link_type);
         return 0;
     }
@@ -416,7 +420,7 @@ rawsock_txbatch_open(struct Adapter *adapter, const char *ifname)
 
     ifindex = if_nametoindex(ifname);
     if (ifindex == 0) {
-        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX: no ifindex, using libpcap TX\n", ifname);
+        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX: no ifindex, trying fallback TX\n", ifname);
         return 0;
     }
 
@@ -426,7 +430,7 @@ rawsock_txbatch_open(struct Adapter *adapter, const char *ifname)
      * bind() is needed and the interface is selected per message. */
     fd = socket(AF_PACKET, SOCK_RAW, 0);
     if (fd < 0) {
-        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX: socket() failed: %s, using libpcap TX\n",
+        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX: socket() failed: %s, trying fallback TX\n",
             ifname, strerror(errno));
         return 0;
     }
@@ -447,7 +451,7 @@ rawsock_txbatch_open(struct Adapter *adapter, const char *ifname)
     iov = (struct iovec *)calloc(TXBATCH_PACKET_COUNT, sizeof(*iov));
     msgs = (struct mmsghdr *)calloc(TXBATCH_PACKET_COUNT, sizeof(*msgs));
     if (iov == NULL || msgs == NULL) {
-        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX: allocation failed, using libpcap TX\n",
+        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX: allocation failed, trying fallback TX\n",
             ifname);
         free(iov);
         free(msgs);
@@ -462,7 +466,7 @@ rawsock_txbatch_open(struct Adapter *adapter, const char *ifname)
         rawsock_txbatch_notify,
         adapter);
     if (adapter->tx_batch == NULL) {
-        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX: batch allocation failed, using libpcap TX\n",
+        LOG(1, "[-] if(%s): AF_PACKET sendmmsg TX: batch allocation failed, trying fallback TX\n",
             ifname);
         free(iov);
         free(msgs);
@@ -522,9 +526,10 @@ rawsock_txbatch_flush_pending(struct Adapter *adapter)
  * (the TX thread; RX-thread packets are queued through it), matching the
  * ring's single-producer design.
  *
- * Any failure during setup or at runtime leaves the ring disabled and
- * transmit falls back to the AF_PACKET sendmmsg batch (or libpcap if that
- * cannot be opened). Set MASSCAN_NO_TXRING=1 to disable the ring outright.
+ * Opt-in with MASSCAN_TXRING=1; the default transmit path is the AF_PACKET
+ * sendmmsg batch. Any failure during setup or at runtime leaves the ring
+ * disabled and transmit falls back to sendmmsg (or libpcap if that cannot
+ * be opened). Set MASSCAN_NO_TXRING=1 to disable the ring outright.
  ***************************************************************************/
 #if defined(__linux__)
 #define TXRING_FRAME_SIZE 2048
@@ -876,9 +881,10 @@ rawsock_send_packet(
         /* oversize/wedged packet: fall through to libpcap for this one */
     }
 
-    /* AF_PACKET sendmmsg batch: normal send path, used while the TX ring
-     * is unavailable/disabled. Partial sends are retried by txbatch; if
-     * a packet cannot be handled here, fall through to libpcap. */
+    /* AF_PACKET sendmmsg batch: default Linux TX path, also used when an
+     * opted-in TX ring is unavailable/disabled. Partial sends are retried
+     * by txbatch; if a packet cannot be handled here, fall through to
+     * libpcap. */
     if (adapter->tx_batch != NULL) {
         if (rawsock_txbatch_send(adapter, packet, length, flush) > 0)
             return 0;
@@ -1434,16 +1440,23 @@ rawsock_init_adapter(const char *adapter_name,
     }
 
     /*----------------------------------------------------------------
-     * AF_PACKET TX (Linux): prefer the mmap TX ring; if it is disabled,
-     * unavailable or fails to open, use the normal AF_PACKET sendmmsg
-     * batch path. If neither is active, transmit uses libpcap as before.
+     * AF_PACKET TX (Linux): default to the normal-kernel-path sendmmsg
+     * batch. MASSCAN_TXRING=1 opts into preferring the mmap TX ring; if
+     * that is disabled, unavailable or fails to open, use sendmmsg. If
+     * neither is active, transmit uses libpcap as before.
      *----------------------------------------------------------------*/
     snprintf(adapter->tx_ifname, sizeof(adapter->tx_ifname), "%s", adapter_name);
 #if defined(__linux__)
     if (!is_pcap_file && adapter->link_type != -1) {
-        rawsock_txring_open(adapter, adapter_name);
-        if (adapter->tx_ring == NULL)
+        if (getenv("MASSCAN_TXRING") != NULL) {
+            rawsock_txring_open(adapter, adapter_name);
+            if (adapter->tx_ring == NULL)
+                (void)rawsock_txbatch_open(adapter, adapter_name);
+        } else {
             (void)rawsock_txbatch_open(adapter, adapter_name);
+            if (adapter->tx_batch == NULL)
+                rawsock_txring_open(adapter, adapter_name);
+        }
     }
 #endif
 

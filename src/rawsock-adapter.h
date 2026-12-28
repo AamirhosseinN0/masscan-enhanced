@@ -14,8 +14,9 @@ struct Adapter
     double pt_start;
     int link_type;
 
-    /* AF_PACKET TX ring (Linux only; unused/NULL elsewhere or on failure,
-     * in which case transmit falls back to libpcap pcap_sendpacket) */
+    /* Opt-in AF_PACKET TX ring (Linux only; selected with MASSCAN_TXRING=1,
+     * unused/NULL elsewhere or on failure, in which case transmit falls
+     * back to the sendmmsg batch then libpcap) */
     void *tx_ring;          /* mmap'ed ring base, or NULL */
     void *tx_ring_frames;   /* same as tx_ring, kept for clarity */
     int tx_fd;              /* AF_PACKET socket, -1 if none */
@@ -26,8 +27,9 @@ struct Adapter
     unsigned tx_queued;     /* frames in SEND_REQUEST state */
     unsigned tx_submit_fails; /* consecutive submit failures (auto-fallback) */
 
-    /* Linux AF_PACKET sendmmsg TX batch. Used when the TX ring is not
-     * active; if it fails repeatedly, transmit falls back to libpcap. */
+    /* Linux AF_PACKET sendmmsg TX batch. Default transmit path; also used
+     * when an opted-in TX ring is unavailable or fails. If batching fails
+     * repeatedly, transmit falls back to libpcap. */
     struct txbatch *tx_batch; /* portable batch queue, or NULL */
     void *tx_batch_iov;       /* struct iovec[tx_batch slots] */
     void *tx_batch_msgs;      /* struct mmsghdr[tx_batch slots] */

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # diagnose-txring.sh -- collect everything needed to debug the
-# "ARP timed-out resolving MAC address" failure when the AF_PACKET
-# TX ring is enabled, on a specific VPS/kernel/NIC combo.
+# "ARP timed-out resolving MAC address" failure when the opt-in AF_PACKET
+# TX ring (MASSCAN_TXRING=1) is enabled, on a specific VPS/kernel/NIC combo.
 #
 # Usage (inside the masscan-enhanced repo on the VPS):
 #     git pull
@@ -40,8 +40,8 @@ run() { echo "+ $*"; "$@" 2>&1 || true; }
 
 # masscan single-target test; extra masscan args in "$@"
 mt() {
-    echo "+ masscan-test: ./bin/masscan 8.8.8.8 -p443 --rate 1000 --wait 0 $*"
-    timeout -k 2 25 $SUDO ./bin/masscan 8.8.8.8 -p443 --rate 1000 --wait 0 "$@" 2>&1 || true
+    echo "+ masscan-test (MASSCAN_TXRING=1): ./bin/masscan 8.8.8.8 -p443 --rate 1000 --wait 0 $*"
+    timeout -k 2 25 $SUDO env MASSCAN_TXRING=1 ./bin/masscan 8.8.8.8 -p443 --rate 1000 --wait 0 "$@" 2>&1 || true
 }
 
 hdr "BASIC INFO"
@@ -83,12 +83,12 @@ else
     echo "no default gateway found"
 fi
 
-hdr "TEST 1: ring ON (the failing case)"
+hdr "TEST 1: opt-in ring ON (MASSCAN_TXRING=1 -- the failing case)"
 run ip -s link show dev "$IFACE"
 mt
 run ip -s link show dev "$IFACE"
 
-hdr "TEST 2: ring OFF (MASSCAN_NO_TXRING=1 -- expected to work)"
+hdr "TEST 2: default sendmmsg TX (MASSCAN_NO_TXRING=1 -- expected to work)"
 echo "+ MASSCAN_NO_TXRING=1 ./bin/masscan 8.8.8.8 -p443 --rate 1000 --wait 0"
 timeout -k 2 25 $SUDO env MASSCAN_NO_TXRING=1 ./bin/masscan 8.8.8.8 -p443 --rate 1000 --wait 0 2>&1 || true
 
@@ -126,8 +126,8 @@ fi
 hdr "TEST 5: strace of ring syscalls, ring ON (the smoking gun)"
 if command -v strace >/dev/null 2>&1; then
     SFILE=".diag-strace.txt"
-    echo "+ strace -f -tt -e trace=socket,bind,setsockopt,mmap,sendto,sendmsg,send ./bin/masscan 8.8.8.8 -p443 --rate 1000 --wait 0"
-    timeout -k 2 25 $SUDO strace -f -tt -e trace=socket,bind,setsockopt,mmap,sendto,sendmsg,send -o "$SFILE" ./bin/masscan 8.8.8.8 -p443 --rate 1000 --wait 0 >/dev/null 2>&1 || true
+    echo "+ strace -f -tt -e trace=socket,bind,setsockopt,mmap,sendto,sendmsg,send env MASSCAN_TXRING=1 ./bin/masscan 8.8.8.8 -p443 --rate 1000 --wait 0"
+    timeout -k 2 25 $SUDO strace -f -tt -e trace=socket,bind,setsockopt,mmap,sendto,sendmsg,send -o "$SFILE" env MASSCAN_TXRING=1 ./bin/masscan 8.8.8.8 -p443 --rate 1000 --wait 0 >/dev/null 2>&1 || true
     echo "--- strace (ring-relevant lines) ---"
     grep -E "AF_PACKET|PACKET_TX_RING|PACKET_VERSION|PACKET_QDISC|sendto\(|bind\(|socket\(|mmap\(.*PROT|E[A-Z][A-Z]+ " "$SFILE" 2>/dev/null | head -300 || true
     echo "--- strace raw head ---"
