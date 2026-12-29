@@ -829,6 +829,23 @@ link_byte_totals() { # stdout: "rx_bytes tx_bytes"
     '
 }
 
+link_live_counters() { # stdout: "rx_bytes tx_bytes rx_dropped rx_missed tx_dropped"
+    link_counters_kv 2>/dev/null | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                p = index($i, "=")
+                if (p == 0) continue
+                key = substr($i, 1, p - 1)
+                v[key] = substr($i, p + 1)
+            }
+            if ("rx_bytes" in v && "tx_bytes" in v)
+                printf "%s %s %s %s %s\n", v["rx_bytes"], v["tx_bytes"], \
+                    (("rx_dropped" in v) ? v["rx_dropped"] : 0), \
+                    (("rx_missed" in v) ? v["rx_missed"] : 0), \
+                    (("tx_dropped" in v) ? v["tx_dropped"] : 0)
+        }'
+}
+
 qdisc_summary() {
     LC_ALL=C tc -s qdisc show dev "$IFACE_DET" 2>&1 | awk '
         function number(x) { gsub(/[^0-9]/, "", x); return x + 0 }
@@ -872,6 +889,23 @@ qdisc_summary() {
             for (i = 1; i <= nd; i++) print detail[i]
         }
     '
+}
+
+qdisc_compact() { # stdout: "dropped_sum max_backlog_bytes max_backlog_packets"
+    qdisc_summary 2>/dev/null | awk '
+        /^summary:/ {
+            for (i = 2; i <= NF; i++) {
+                p = index($i, "=")
+                if (p == 0) continue
+                key = substr($i, 1, p - 1)
+                val = substr($i, p + 1)
+                if (key == "dropped_sum") dropped = val
+                else if (key == "max_backlog_bytes") backlog_bytes = val
+                else if (key == "max_backlog_packets") backlog_packets = val
+            }
+            print dropped + 0, backlog_bytes + 0, backlog_packets + 0
+            exit
+        }'
 }
 
 netdiag_snapshot() { # $1=label $2=elapsed seconds $3=tx Mbps $4=rx Mbps
@@ -1081,6 +1115,21 @@ fi
     tx0="${TX_START:-}"; mean_rate=0; total="${TOTAL_WIRE:-0}"; resume_sent="${RESUME_SENT:-0}"; total=$(( total + resume_sent ))
     _netdiag_prev_ns="${NETDIAG_START_NS:-$(date +%s%N)}"
     _netdiag_prev_bytes="${NETDIAG_START_BYTES:-}"
+    _live_prev_ns="$prevns"
+    _live_prev_rxbytes=0; _live_prev_txbytes=0; _live_prev_rxdrop=0; _live_prev_miss=0; _live_prev_txdrop=0
+    _live_init="$(link_live_counters 2>/dev/null || true)"
+    if [ -n "$_live_init" ]; then
+        set -- $_live_init
+        _live_prev_rxbytes="${1:-0}"; _live_prev_txbytes="${2:-0}"
+        _live_prev_rxdrop="${3:-0}"; _live_prev_miss="${4:-0}"; _live_prev_txdrop="${5:-0}"
+    fi
+    _live_tx="?"; _live_rx="?"; _live_rxdrop_delta=0; _live_txdrop_delta=0; _live_miss_delta=0
+    _prev_qdrop=0; _live_qbackb=0; _live_qbackp=0; _live_qdrop_delta=0
+    _qcompact_init="$(qdisc_compact 2>/dev/null || true)"
+    if [ -n "$_qcompact_init" ]; then
+        set -- $_qcompact_init
+        _prev_qdrop="${1:-0}"; _live_qbackb="${2:-0}"; _live_qbackp="${3:-0}"
+    fi
     prev_dsent=0; hist=()
     off=(); dead=()
     for (( _mi=1; _mi<=SHARDS; _mi++ )); do off[$_mi]=0; dead[$_mi]=0; done
@@ -1114,6 +1163,39 @@ fi
             fi
         done
         cur="$(tx_now)"; ns="$(date +%s%N)"
+        # Compact live network metrics for the progress line. Interface
+        # counters update every progress sample; qdisc drop/backlog shows
+        # the current sample's increase and present maximum backlog.
+        _live_now="$(link_live_counters 2>/dev/null || true)"
+        if [ -n "$_live_now" ]; then
+            set -- $_live_now
+            _lrxb="${1:-0}"; _ltxb="${2:-0}"; _lrxd="${3:-0}"; _lmiss="${4:-0}"; _ltxd="${5:-0}"
+            _ldt_ns=$(( ns - _live_prev_ns ))
+            if [ "$_ldt_ns" -gt 0 ] && [ "$_lrxb" -ge "$_live_prev_rxbytes" ] && [ "$_ltxb" -ge "$_live_prev_txbytes" ]; then
+                _live_rx="$(awk -v a="$_live_prev_rxbytes" -v b="$_lrxb" -v ns="$_ldt_ns" 'BEGIN { printf "%.1f", (b - a) * 8000 / ns }')"
+                _live_tx="$(awk -v a="$_live_prev_txbytes" -v b="$_ltxb" -v ns="$_ldt_ns" 'BEGIN { printf "%.1f", (b - a) * 8000 / ns }')"
+            else
+                _live_rx="?"; _live_tx="?"
+            fi
+            if [ "$_lrxd" -ge "$_live_prev_rxdrop" ]; then _live_rxdrop_delta=$(( _lrxd - _live_prev_rxdrop )); else _live_rxdrop_delta="$_lrxd"; fi
+            if [ "$_ltxd" -ge "$_live_prev_txdrop" ]; then _live_txdrop_delta=$(( _ltxd - _live_prev_txdrop )); else _live_txdrop_delta="$_ltxd"; fi
+            if [ "$_lmiss" -ge "$_live_prev_miss" ]; then _live_miss_delta=$(( _lmiss - _live_prev_miss )); else _live_miss_delta="$_lmiss"; fi
+            _live_prev_rxbytes="$_lrxb"; _live_prev_txbytes="$_ltxb"
+            _live_prev_rxdrop="$_lrxd"; _live_prev_miss="$_lmiss"; _live_prev_txdrop="$_ltxd"
+            _live_prev_ns="$ns"
+        else
+            _live_tx="?"; _live_rx="?"
+            _live_rxdrop_delta=0; _live_txdrop_delta=0; _live_miss_delta=0
+        fi
+        _qc="$(qdisc_compact 2>/dev/null || true)"
+        if [ -n "$_qc" ]; then
+            set -- $_qc
+            _cur_qdrop="${1:-0}"; _live_qbackb="${2:-0}"; _live_qbackp="${3:-0}"
+            if [ "$_cur_qdrop" -ge "$_prev_qdrop" ]; then _live_qdrop_delta=$(( _cur_qdrop - _prev_qdrop )); else _live_qdrop_delta="$_cur_qdrop"; fi
+            _prev_qdrop="$_cur_qdrop"
+        else
+            _live_qdrop_delta="?"; _live_qbackb="?"; _live_qbackp="?"
+        fi
         dt=$(( (ns - prevns) / 1000000000 ))
         if [ -n "${cur:-}" ] && [ -n "${prev:-}" ] && [ "$dt" -ge 1 ]; then
             inst=$(( (cur - prev) / dt ))
@@ -1167,7 +1249,7 @@ fi
                     eta="--:--:--"; waitnote=" | sending done -- waiting for late replies"
                 fi
             fi
-            echo "[run-sharded] [$bar] ${pct}% | sent $(human "$dsent")/$tot_s | $inst pps (mean $mean_rate, target $RATE) | found $seen | ETA $eta$waitnote"
+            echo "[run-sharded] [$bar] ${pct}% | sent $(human "$dsent")/$tot_s | $inst pps (mean $mean_rate, target $RATE) | found $seen | ETA $eta$waitnote | net tx=${_live_tx}Mbps rx=${_live_rx}Mbps drp=rx${_live_rxdrop_delta}/tx${_live_txdrop_delta} miss${_live_miss_delta} qdrop${_live_qdrop_delta} qback=${_live_qbackb}B/${_live_qbackp}p"
             write_state "$dsent" "$seen" || true
         fi
         diag_ns="$(date +%s%N)"

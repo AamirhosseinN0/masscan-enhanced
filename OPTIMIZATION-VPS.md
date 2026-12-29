@@ -214,6 +214,19 @@ low, that distinguishes replies arriving and being filtered from replies
 never reaching the VPS or being dropped by the provider. Share
 `<name>.netstat.log` with support when diagnosing scan symmetry.
 
+The monitor also appends a compact network segment to every live progress
+line next to the mean pps:
+
+```text
+... | found 123 | ETA 00:10:00 | net tx=174.2Mbps rx=1.8Mbps drp=rx0/tx0 miss0 qdrop0 qback=0B/0p
+```
+
+`tx`/`rx` are guest interface upload/download Mbps, `drp=rx/tx` are
+interface RX/TX packet drops since the previous sample, `miss` is RX
+missed, `qdrop` is the qdisc drop increase, and `qback` is the current
+maximum qdisc backlog in bytes/packets. The detailed cumulative counters
+remain in `<name>.netstat.log`.
+
 **TX batching on by default.** On Ethernet adapters, Linux transmit opens
 a TX-only AF_PACKET `SOCK_RAW` socket (protocol 0, so it receives no
 packet copies) and uses `sendmmsg()` on the regular kernel send path, not

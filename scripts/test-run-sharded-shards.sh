@@ -535,6 +535,13 @@ else
     sed 's/^/    /' "$CASE/outAD.netstat.log" >&2
     FAILURES=$((FAILURES + 1))
 fi
+if grep -Eq '^\[run-sharded\].*mean [0-9]+, target [^|]+ \| found [0-9]+ \| ETA [0-9:-]+[^|]* \| net tx=0\.0Mbps rx=0\.0Mbps drp=rx0/tx0 miss0 qdrop0 qback=4096B/17p$' "$WORK/logAD.txt"; then
+    echo "PASS AD-inline network metrics appear with mean pps on the run progress line"
+else
+    echo "FAIL AD-inline network metrics missing or malformed on the run progress line" >&2
+    grep -n 'run-sharded' "$WORK/logAD.txt" | sed 's/^/    /' >&2 || true
+    FAILURES=$((FAILURES + 1))
+fi
 
 if [ "$FAILURES" -ne 0 ]; then
     echo "RESULT: $FAILURES shard-plan case(s) FAILED" >&2
