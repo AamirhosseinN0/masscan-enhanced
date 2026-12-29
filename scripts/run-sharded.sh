@@ -770,10 +770,166 @@ case "$EFF_RETRIES" in ''|*[!0-9]*) EFF_RETRIES=2 ;; esac
 [ "$EFF_RETRIES" -gt 999 ] && EFF_RETRIES=999
 TOTAL_WIRE="$(awk -v a="$TOTAL_PROBES" -v r="$EFF_RETRIES" 'BEGIN{ printf "%.0f", a*(1+r) }')"
 
-IFACE_DET="$(ip route show default 2>/dev/null | awk '{print $5; exit}')" || true
+SCAN_IFACE=""
+_iface_next=0
+for _tok in "$@"; do
+    if [ "$_iface_next" = 1 ]; then
+        SCAN_IFACE="$_tok"
+        _iface_next=0
+        continue
+    fi
+    case "$_tok" in
+        -e|--interface|--adapter|--if) _iface_next=1 ;;
+        --interface=*|--adapter=*|--if=*) SCAN_IFACE="${_tok#*=}" ;;
+        -e?*) SCAN_IFACE="${_tok#-e}" ;;
+    esac
+done
+IFACE_DET="$SCAN_IFACE"
+if [ -z "$IFACE_DET" ]; then
+    IFACE_DET="$(ip route show default 2>/dev/null | awk '{print $5; exit}')" || true
+fi
 IFACE_DET="${IFACE_DET:-eth0}"
 tx_now() { ip -s link show dev "$IFACE_DET" 2>/dev/null | awk '/TX:/{getline; print $2; exit}'; }
 TX_START="$(tx_now)" || true
+
+# --- network diagnostics log ----------------------------------------------
+# Keep a separate report-friendly log of guest NIC counters and queue state.
+# The interface counters are read before the per-shard socket/BPF filters, so
+# RX here includes replies that the BPF later discards from userspace.
+NETDIAG_LOG="${PREFIX}.netstat.log"
+NETDIAG_INTERVAL="${MASSCAN_NETSTAT_INTERVAL:-5}"
+case "$NETDIAG_INTERVAL" in ''|*[!0-9]*|0) NETDIAG_INTERVAL=5 ;; esac
+NETDIAG_START_NS=""
+NETDIAG_START_BYTES=""
+
+link_counters_kv() {
+    ip -s link show dev "$IFACE_DET" 2>/dev/null | awk '
+        /^[[:space:]]*RX:/ {
+            n = 0
+            for (i = 2; i <= NF; i++) key[++n] = tolower($i)
+            if (getline > 0)
+                for (i = 1; i <= n; i++) printf "rx_%s=%s ", key[i], $i
+            next
+        }
+        /^[[:space:]]*TX:/ {
+            n = 0
+            for (i = 2; i <= NF; i++) key[++n] = tolower($i)
+            if (getline > 0)
+                for (i = 1; i <= n; i++) printf "tx_%s=%s ", key[i], $i
+            next
+        }
+    '
+}
+
+link_byte_totals() { # stdout: "rx_bytes tx_bytes"
+    ip -s link show dev "$IFACE_DET" 2>/dev/null | awk '
+        /^[[:space:]]*RX:/ { if (getline > 0) rx = $1; next }
+        /^[[:space:]]*TX:/ { if (getline > 0) tx = $1; next }
+        END { if (rx != "" && tx != "") print rx " " tx }
+    '
+}
+
+qdisc_summary() {
+    LC_ALL=C tc -s qdisc show dev "$IFACE_DET" 2>&1 | awk '
+        function number(x) { gsub(/[^0-9]/, "", x); return x + 0 }
+        /^qdisc / {
+            qdiscs++
+            q = $0
+            if (root == "") root = $0
+            next
+        }
+        /Sent [0-9]+ bytes/ {
+            sent_blocks++
+            d = 0; o = 0; r = 0
+            for (i = 1; i <= NF; i++) {
+                tok = $i; gsub(/[(),]/, "", tok)
+                if (tok == "dropped") d = number($(i + 1))
+                else if (tok == "overlimits") o = number($(i + 1))
+                else if (tok == "requeues") r = number($(i + 1))
+            }
+            dropped += d; overlimits += o; requeues += r
+            if (d > 0 || o > 0 || r > 0)
+                detail[++nd] = "nonzero: " q " | " $0
+            next
+        }
+        /^[[:space:]]*backlog / {
+            backlog_blocks++
+            b = $2; sub(/[^0-9].*$/, "", b); b += 0
+            p = $3; sub(/[^0-9].*$/, "", p); p += 0
+            if (b > maxb) maxb = b
+            if (p > maxp) maxp = p
+            if (b > 0 || p > 0)
+                detail[++nd] = "backlog: " q " | " $0
+            next
+        }
+        END {
+            if (qdiscs == 0) {
+                print "summary: no qdisc stats available"
+                exit
+            }
+            printf "summary: qdiscs=%d sent_blocks=%d backlog_blocks=%d dropped_sum=%d overlimits_sum=%d requeues_sum=%d max_backlog_bytes=%d max_backlog_packets=%d root=\"%s\"\n", \
+                qdiscs, sent_blocks, backlog_blocks, dropped, overlimits, requeues, maxb, maxp, root
+            for (i = 1; i <= nd; i++) print detail[i]
+        }
+    '
+}
+
+netdiag_snapshot() { # $1=label $2=elapsed seconds $3=tx Mbps $4=rx Mbps
+    local _label="${1:-sample}" _elapsed="${2:-?}" _tx="${3:-}" _rx="${4:-}"
+    local _ts _kv _qdisc _eth
+    _ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date 2>/dev/null || echo '?')"
+    _kv="$(link_counters_kv 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+    {
+        printf '\n=== %s elapsed=%ss time=%s iface=%s' "$_label" "$_elapsed" "$_ts" "$IFACE_DET"
+        [ -n "$_tx" ] && printf ' tx_mbps=%s' "$_tx"
+        [ -n "$_rx" ] && printf ' rx_mbps=%s' "$_rx"
+        printf ' ===\n'
+        if [ -n "$_kv" ]; then
+            printf 'link: iface=%s %s\n' "$IFACE_DET" "$_kv"
+        else
+            printf 'link: iface=%s counters unavailable\n' "$IFACE_DET"
+        fi
+        if command -v tc >/dev/null 2>&1; then
+            _qdisc="$(qdisc_summary 2>/dev/null || true)"
+            if [ -n "$_qdisc" ]; then
+                printf '%s\n' "$_qdisc" | sed 's/^[[:space:]]*/qdisc: /'
+            else
+                echo 'qdisc: no output'
+            fi
+        else
+            echo 'qdisc: tc unavailable'
+        fi
+        if command -v ethtool >/dev/null 2>&1; then
+            _eth="$(LC_ALL=C ethtool -S "$IFACE_DET" 2>/dev/null | awk 'tolower($1) ~ /(drop|miss|err|fifo|discard|overrun|busy|backlog|allowance|throttle)/ && ($2 + 0) > 0 { print }' || true)"
+            if [ -n "$_eth" ]; then
+                printf '%s\n' "$_eth" | sed 's/^[[:space:]]*/ethtool: /'
+            else
+                echo 'ethtool: no nonzero matching counters (or stats unavailable)'
+            fi
+        else
+            echo 'ethtool: unavailable'
+        fi
+    } >> "$NETDIAG_LOG" 2>/dev/null || true
+}
+
+netdiag_final_snapshot() { # $1=label
+    local _label="${1:-final}" _ns _elapsed _cur _rates _tx="" _rx=""
+    [ -n "${NETDIAG_START_NS:-}" ] || return 0
+    _ns="$(date +%s%N 2>/dev/null || echo 0)"
+    _elapsed=$(( (_ns - NETDIAG_START_NS) / 1000000000 ))
+    _cur="$(link_byte_totals 2>/dev/null || true)"
+    if [ -n "$_cur" ] && [ -n "${NETDIAG_START_BYTES:-}" ]; then
+        _rates="$(awk -v p="$NETDIAG_START_BYTES" -v c="$_cur" -v ns="$((_ns - NETDIAG_START_NS))" 'BEGIN {
+            split(p, a, " "); split(c, b, " ");
+            if (ns > 0 && b[1] >= a[1] && b[2] >= a[2])
+                printf "%.3f %.3f", (b[2] - a[2]) * 8000 / ns, (b[1] - a[1]) * 8000 / ns;
+            else
+                print "? ?";
+        }')"
+        _tx="${_rates%% *}"; _rx="${_rates##* }"
+    fi
+    netdiag_snapshot "$_label" "$_elapsed" "$_tx" "$_rx"
+}
 
 echo "[+] detected $NPROC CPU(s) -> $SHARDS shard(s)${_SHARD_OVERRIDE_NOTE}: each shard is one masscan process (TX+RX) pinned to its own CPU set"
 for (( _i=1; _i<=SHARDS; _i++ )); do
@@ -800,12 +956,22 @@ fi
 : > "${PREFIX}.lst" 2>/dev/null || true        # live-merged results start clean
 : > "${PREFIX}.shards.log" 2>/dev/null || true # shard chatter goes here; terminal stays clean
 rm -f "${PREFIX}".shard*.lst 2>/dev/null || true # stale shard outputs from a previous run
+{
+    echo "# run-sharded network diagnostics"
+    echo "# interface=$IFACE_DET"
+    echo "# interval=${NETDIAG_INTERVAL}s (override with MASSCAN_NETSTAT_INTERVAL)"
+    echo "# tx_mbps/rx_mbps are guest interface byte-rate deltas; RX includes packets later dropped by the per-shard BPF"
+    echo "# link: interface counters before BPF/userspace; qdisc: tc backlog/queue/drop summary; ethtool: nonzero drop/miss/error/queue-drop driver counters"
+} > "$NETDIAG_LOG" 2>/dev/null || true
 
 if [ ! -x "$BIN" ] && ! command -v "$BIN" >/dev/null 2>&1; then
     echo "[-] masscan binary not found or not executable: $BIN" >&2
     echo "    Run this script from the masscan-enhanced folder (where ./bin/masscan exists)." >&2
     exit 1
 fi
+NETDIAG_START_NS="$(date +%s%N 2>/dev/null || echo 0)"
+NETDIAG_START_BYTES="$(link_byte_totals 2>/dev/null || true)"
+netdiag_snapshot "start" "0" || true
 shard_dead() { # bash reaps dead background jobs, so a gone /proc entry also means dead
     local st
     kill -0 "$1" 2>/dev/null || return 0
@@ -855,10 +1021,15 @@ handle_interrupt() { # Ctrl+C / SIGTERM: stop shards, save partials, keep state
     for (( _int_i=1; _int_i<=SHARDS; _int_i++ )); do
         [ -n "${PIDS[$_int_i]:-}" ] && wait "${PIDS[$_int_i]}" 2>/dev/null
     done
-    [ -n "${MONITOR_PID:-}" ] && kill "$MONITOR_PID" 2>/dev/null
+    if [ -n "${MONITOR_PID:-}" ]; then
+        kill "$MONITOR_PID" 2>/dev/null
+        wait "$MONITOR_PID" 2>/dev/null
+    fi
+    netdiag_final_snapshot "interrupted" || true
     rm -f "${PREFIX}.chunk.tmp" 2>/dev/null || true
     do_merge
     echo "[+] partial results saved: $(wc -l < "${PREFIX}.lst" 2>/dev/null || echo 0) unique results in ${PREFIX}.lst"
+    echo "[+] network diagnostics saved: ${NETDIAG_LOG}"
     echo "[+] unfinished scan state saved -- run this script again and choose to continue, or start a new scan"
     exit 130
 }
@@ -885,6 +1056,7 @@ for (( _i=1; _i<=SHARDS; _i++ )); do
     PIDS[$_i]=$!
 done
 echo "[+] shards started (pids ${PIDS[*]}); shard output: ${PREFIX}.shards.log"
+echo "[+] network diagnostics: ${NETDIAG_LOG} (guest TX/RX Mbps, interface errors/drops/misses, driver counters, qdisc queue; every ${NETDIAG_INTERVAL}s)"
 sleep 2
 _died_early=0
 for (( _i=1; _i<=SHARDS; _i++ )); do
@@ -907,6 +1079,8 @@ fi
     seen=0
     CHUNK="${PREFIX}.chunk.tmp"
     tx0="${TX_START:-}"; mean_rate=0; total="${TOTAL_WIRE:-0}"; resume_sent="${RESUME_SENT:-0}"; total=$(( total + resume_sent ))
+    _netdiag_prev_ns="${NETDIAG_START_NS:-$(date +%s%N)}"
+    _netdiag_prev_bytes="${NETDIAG_START_BYTES:-}"
     prev_dsent=0; hist=()
     off=(); dead=()
     for (( _mi=1; _mi<=SHARDS; _mi++ )); do off[$_mi]=0; dead[$_mi]=0; done
@@ -996,6 +1170,26 @@ fi
             echo "[run-sharded] [$bar] ${pct}% | sent $(human "$dsent")/$tot_s | $inst pps (mean $mean_rate, target $RATE) | found $seen | ETA $eta$waitnote"
             write_state "$dsent" "$seen" || true
         fi
+        diag_ns="$(date +%s%N)"
+        diag_dt=$(( (diag_ns - _netdiag_prev_ns) / 1000000000 ))
+        if [ "$diag_dt" -ge "$NETDIAG_INTERVAL" ]; then
+            diag_cur="$(link_byte_totals 2>/dev/null || true)"
+            diag_tx=""; diag_rx=""
+            if [ -n "$diag_cur" ] && [ -n "$_netdiag_prev_bytes" ]; then
+                diag_rates="$(awk -v p="$_netdiag_prev_bytes" -v c="$diag_cur" -v ns="$((diag_ns - _netdiag_prev_ns))" 'BEGIN {
+                    split(p, a, " "); split(c, b, " ");
+                    if (ns > 0 && b[1] >= a[1] && b[2] >= a[2])
+                        printf "%.3f %.3f", (b[2] - a[2]) * 8000 / ns, (b[1] - a[1]) * 8000 / ns;
+                    else
+                        print "? ?";
+                }')"
+                diag_tx="${diag_rates%% *}"; diag_rx="${diag_rates##* }"
+            fi
+            diag_elapsed=$(( (diag_ns - ${NETDIAG_START_NS:-$diag_ns}) / 1000000000 ))
+            netdiag_snapshot "periodic" "$diag_elapsed" "$diag_tx" "$diag_rx"
+            _netdiag_prev_ns="$diag_ns"
+            [ -n "$diag_cur" ] && _netdiag_prev_bytes="$diag_cur"
+        fi
         prev="$cur"; prevns="$ns"
     done
     rm -f "$CHUNK" 2>/dev/null || true
@@ -1011,6 +1205,8 @@ for (( _i=1; _i<=SHARDS; _i++ )); do
     _rcs+="${_rcs:+ }shard${_i}=${_rc}"
 done
 kill "$MONITOR_PID" 2>/dev/null || true
+wait "$MONITOR_PID" 2>/dev/null || true
+netdiag_final_snapshot "final" || true
 rm -f "${PREFIX}.chunk.tmp" 2>/dev/null || true
 
 # Print shard-log highlights (failures / ring self-heal) kept off the terminal.
@@ -1023,6 +1219,7 @@ if [ "$_all_ok" != "1" ]; then
     tail -n 15 "${PREFIX}.shards.log" 2>/dev/null || true
 fi
 echo "[+] shard log (full): ${PREFIX}.shards.log"
+echo "[+] network diagnostics log (full): ${NETDIAG_LOG}"
 
 # Shards cover disjoint targets; a sorted union is a valid result file.
 # (On resume, previous partial results are merged in from the seed file.)

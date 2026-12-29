@@ -48,9 +48,39 @@ cat > "$CASE/stubs/ip" <<'STUBEOF'
 #!/usr/bin/env bash
 case "$*" in
     *"route show default"*) echo "default via 127.0.0.1 dev eth0 proto dhcp" ;;
-    *"link show"*) printf '2: eth0: <BROADCAST,MULTICAST> mtu 1500\n    TX: bytes packets errs dropped fifo coll carrier mcast\n    0 0 0 0 0 0 0 0\n' ;;
+    *"link show"*) cat <<'IPSTATS'
+2: eth0: <BROADCAST,MULTICAST> mtu 1500
+    RX:  bytes packets errors dropped missed overrun mcast
+    8000 80 1 2 3 4 5
+    TX:  bytes packets errors dropped carrier collsns
+    9000 90 6 7 8 9
+IPSTATS
+        ;;
     *) : ;;
 esac
+exit 0
+STUBEOF
+cat > "$CASE/stubs/tc" <<'STUBEOF'
+#!/usr/bin/env bash
+cat <<'TCOUT'
+qdisc fq_codel 0: dev eth0 root refcnt 2 limit 10240p flows 1024
+ Sent 12345 bytes 100 pkt (dropped 11, overlimits 12 requeues 13)
+ backlog 4096b 17p requeues 13
+TCOUT
+exit 0
+STUBEOF
+cat > "$CASE/stubs/ethtool" <<'STUBEOF'
+#!/usr/bin/env bash
+cat <<'ETHSTATS'
+NIC statistics:
+     rx_packets: 80
+     rx_dropped: 21
+     rx_fifo_errors: 0
+     rx_missed_errors: 22
+     tx_queue_0_packets: 90
+     tx_queue_0_drops: 23
+     bw_out_allowance_exceeded: 24
+ETHSTATS
 exit 0
 STUBEOF
 # taskset stub: record the CPU set the shard was pinned to in TASKSET_CPUS,
@@ -62,7 +92,8 @@ if [ "$1" = "-c" ]; then _cpu="${2:-}"; shift 2; fi
 export TASKSET_CPUS="$_cpu"
 exec "$@"
 STUBEOF
-chmod +x "$CASE/stubs/nproc" "$CASE/stubs/getconf" "$CASE/stubs/ip" "$CASE/stubs/taskset"
+chmod +x "$CASE/stubs/nproc" "$CASE/stubs/getconf" "$CASE/stubs/ip" \
+    "$CASE/stubs/taskset" "$CASE/stubs/tc" "$CASE/stubs/ethtool"
 
 # Fake masscan: records TASKSET_CPUS + argv, creates its shard output with a
 # per-shard unique line and a shared duplicate line (to test the union merge).
@@ -89,6 +120,7 @@ if [ -n "$_out" ]; then
     printf 'open tcp 80 127.0.0.%s 1234567890\n' "${_idx:-1}" > "$_out"
     printf 'dup tcp 443 127.0.0.1 1\n' >> "$_out"
 fi
+if [ -n "${FAKE_SLEEP:-}" ]; then sleep "$FAKE_SLEEP"; fi
 exit 0
 FAKEEOF
 chmod +x "$CASE/bin/masscan"
@@ -102,7 +134,7 @@ reset_case() {
     rm -rf "$RECORD.d"
     mkdir -p "$RECORD.d"
     rm -f "$CASE"/.run-sharded.state "$CASE"/.run-sharded.state.tmp \
-          "$CASE"/*.chunk.tmp 2>/dev/null || true
+          "$CASE"/*.chunk.tmp "$CASE"/*.netstat.log 2>/dev/null || true
 }
 
 run_cli() { # $1 = log file, rest = run-sharded args; env: STUB_NPROC etc.
@@ -110,7 +142,9 @@ run_cli() { # $1 = log file, rest = run-sharded args; env: STUB_NPROC etc.
     ( cd "$CASE" && \
         export FAKE_RECORD="$RECORD" PATH="$CASE/stubs:$PATH" \
                STUB_NPROC="${STUB_NPROC:-8}" STUB_GETCONF="${STUB_GETCONF:-}" \
-               MASSCAN_SHARDS="${MASSCAN_SHARDS:-}" && \
+               MASSCAN_SHARDS="${MASSCAN_SHARDS:-}" \
+               FAKE_SLEEP="${FAKE_SLEEP:-}" \
+               MASSCAN_NETSTAT_INTERVAL="${MASSCAN_NETSTAT_INTERVAL:-}" && \
         bash scripts/run-sharded.sh "$@" > "$log" 2>&1 )
 }
 
@@ -227,6 +261,24 @@ if grep -q "detected 8 CPU(s) -> 4 shard(s)" "$WORK/logA.txt" && grep -q "shared
 else
     echo "FAIL A-8vcpu launch summary missing shard/seed lines:" >&2
     sed 's/^/    /' "$WORK/logA.txt" >&2
+    FAILURES=$((FAILURES + 1))
+fi
+if grep -q '^# interface=eth0' "$CASE/outA.netstat.log" && \
+   grep -q '^=== start ' "$CASE/outA.netstat.log" && \
+   grep -q '^=== final ' "$CASE/outA.netstat.log" && \
+   grep -q '^link: iface=eth0 .*rx_dropped=2 .*rx_missed=3 .*tx_dropped=7' "$CASE/outA.netstat.log" && \
+   grep -q '^qdisc: summary: qdiscs=1 .*dropped_sum=11 .*overlimits_sum=12 .*requeues_sum=13 .*max_backlog_bytes=4096 .*max_backlog_packets=17 .*root="qdisc fq_codel' "$CASE/outA.netstat.log" && \
+   grep -q '^qdisc: nonzero: .*dropped 11' "$CASE/outA.netstat.log" && \
+   grep -q '^qdisc: backlog: .*backlog 4096b 17p' "$CASE/outA.netstat.log" && \
+   grep -q '^ethtool: .*rx_missed_errors: 22' "$CASE/outA.netstat.log" && \
+   grep -q '^ethtool: .*tx_queue_0_drops: 23' "$CASE/outA.netstat.log" && \
+   grep -q '^ethtool: .*bw_out_allowance_exceeded: 24' "$CASE/outA.netstat.log" && \
+   ! grep -q '^ethtool: .*rx_packets: 80' "$CASE/outA.netstat.log" && \
+   ! grep -q '^ethtool: .*rx_fifo_errors: 0' "$CASE/outA.netstat.log"; then
+    echo "PASS A-8vcpu network diagnostics log captures link drops/misses, qdisc queue, and driver counters"
+else
+    echo "FAIL A-8vcpu network diagnostics log missing expected sections" >&2
+    sed 's/^/    /' "$CASE/outA.netstat.log" >&2
     FAILURES=$((FAILURES + 1))
 fi
 
@@ -469,6 +521,20 @@ reset_case; STUB_NPROC=4 run_cli "$WORK/logAC.txt" 400000 outAC 127.0.0.1 -p80 \
     -cplan.conf
 build_plan
 check_broad_bpf "AC-attached-config"
+
+# --- Case AD: periodic diagnostics, interval override, interface override ---
+reset_case; STUB_NPROC=2 FAKE_SLEEP=5 MASSCAN_NETSTAT_INTERVAL=1 \
+    run_cli "$WORK/logAD.txt" 100000 outAD 127.0.0.1 -p80 --interface eth1
+if grep -q '^# interface=eth1' "$CASE/outAD.netstat.log" && \
+   grep -q '^=== start .*iface=eth1' "$CASE/outAD.netstat.log" && \
+   grep -q '^=== periodic elapsed=[0-9].*iface=eth1 tx_mbps=0.000 rx_mbps=0.000' "$CASE/outAD.netstat.log" && \
+   grep -q '^=== final .*iface=eth1' "$CASE/outAD.netstat.log"; then
+    echo "PASS AD-periodic network diagnostics honors interval and explicit interface"
+else
+    echo "FAIL AD-periodic network diagnostics missing periodic/interface entries" >&2
+    sed 's/^/    /' "$CASE/outAD.netstat.log" >&2
+    FAILURES=$((FAILURES + 1))
+fi
 
 if [ "$FAILURES" -ne 0 ]; then
     echo "RESULT: $FAILURES shard-plan case(s) FAILED" >&2

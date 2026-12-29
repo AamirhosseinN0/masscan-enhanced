@@ -190,6 +190,30 @@ valid results. Filter compile/install failure also falls back to
 unfiltered capture (it is slower, not wrong). Every filter change must
 still pass the golden scan diff and zero-drop sweep below.
 
+**Network diagnostics log.** Each `run-sharded.sh` run now writes
+`<name>.netstat.log` alongside `<name>.shards.log`. It records `start`,
+`periodic` (default every 5 s; override with
+`MASSCAN_NETSTAT_INTERVAL=<seconds>`), and `final` snapshots for the
+selected interface (respects masscan `--interface`/`-e`, otherwise the
+default-route interface). Each snapshot contains:
+
+- `tx_mbps`/`rx_mbps` from guest interface byte-counter deltas, plus
+  normalized `ip -s link` counters: bytes, packets, errors, dropped,
+  missed, overrun, carrier errors, etc.;
+- a compact `tc -s qdisc` summary: qdisc count, summed
+  dropped/overlimits/requeues, maximum backlog bytes/packets and root
+  qdisc, with detail lines only for nonzero drops/backlogs;
+- nonzero matching `ethtool -S` driver counters for drops, misses,
+  errors, FIFO/overrun, throttling, backlog, busy, and bandwidth
+  allowance/queue drops when the driver exposes them.
+
+The RX counters are read from the guest interface **before** the
+per-shard BPF filters. If this file shows RX traffic (and/or non-zero
+interface drops or backlog) while masscan's userspace reply traffic is
+low, that distinguishes replies arriving and being filtered from replies
+never reaching the VPS or being dropped by the provider. Share
+`<name>.netstat.log` with support when diagnosing scan symmetry.
+
 **TX batching on by default.** On Ethernet adapters, Linux transmit opens
 a TX-only AF_PACKET `SOCK_RAW` socket (protocol 0, so it receives no
 packet copies) and uses `sendmmsg()` on the regular kernel send path, not
@@ -293,8 +317,10 @@ sorted and compressed into ranges, so the 6,483-port two-part list
 becomes a ~7 KB `-p` spec. Regression test:
 `bash scripts/test-run-sharded-ports.sh` and
 `bash scripts/test-run-sharded-shards.sh` (fake masscan, no scanning;
-the second covers CPU detection, shard plan, ports, shared seed, and
-narrowed/broad/custom/unfiltered BPF selection).
+the second covers CPU detection, shard plan, ports, shared seed,
+narrowed/broad/custom/unfiltered BPF selection, and the network
+diagnostics log including periodic sampling and explicit interface
+selection).
 `bash scripts/test-p2opt.sh` covers exact BlackRock and SipHash
 optimization equality. `bash scripts/test-txbatch.sh`
 compiles and runs the portable C unit tests for TX batching, partial
