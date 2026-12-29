@@ -12,6 +12,9 @@ struct BlackRock {
     uint64_t a_mask;
     uint64_t b_bits;
     uint64_t b_mask;
+    /* Reciprocals for blackrock_shuffle(), set by blackrock_init(). */
+    uint64_t a_recip;
+    uint64_t b_recip;
 };
 
 /**

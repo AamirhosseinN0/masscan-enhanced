@@ -38,11 +38,15 @@ run your scans. Already inside a clone: `bash scripts/setup-vps.sh`.
 | `src/templ-pkt.c` (5.4) | IPv4 header checksum is finished incrementally from the template's partial header sum (including IPv4 options and UDP length fixup) instead of re-summing the whole header per packet. IP ID, addresses, lengths, ports, sequence numbers and TCP/UDP/SCTP/ICMP checksums use safe wider big-endian stores. Checksum math and all packet bytes are unchanged. |
 | `src/main.c` + `src/util-mix.h` (5.4) | Only the non-security source-IP/source-port selection hash inside the configured range uses a fast SplitMix64-style mixer. Mask/range and shard-block logic are unchanged. Actual SYN cookies are still SipHash; retries, random walk and BlackRock are untouched. |
 | `src/main.c` | TCP replies are checked against this shard's source-port range before the SYN-cookie SipHash is calculated. Non-TCP handlers keep their original order. The probe flush flag is now `batch_size == 1` (IPv4 and IPv6), so the last probe of each throttle batch is actually flushed; previously `!batch_size` was always false inside the loop. |
+| `src/crypto-blackrock.[ch]` | `blackrock_init()` precomputes exact reciprocals for the two Feistel divisors. `blackrock_shuffle()` replaces each hot-path divide/modulo with a 128-bit multiply-high reciprocal step plus one correction subtraction. The output and permutation are identical for every range, seed and round count tested. Compilers without 128-bit integer support keep the original `/` and `%` implementation. |
+| `src/crypto-siphash24.h` + `src/syn-cookie.c` | The fixed 16-byte SipHash-2-4 used by IPv4 SYN cookies is a register-based, always-inline specialization (`siphash24_2x64`). On little-endian hosts the cookie function builds the two message words and two key words directly, eliminating the generic byte-oriented buffer path without changing the hash formula or output. Big-endian and unknown-endianness builds, plus the generic `siphash24()` used elsewhere, keep the original implementation. |
+| `scripts/run-sharded.sh` | The automatic per-shard kernel BPF filter is narrowed to TCP SYN-ACK replies for the default open-only scan, so closed-port RSTs are dropped before reaching userspace. Modes that need other TCP flags (banners, closed-port/all output, protocol-specific handlers, raw capture/tracing/config files) automatically retain the previous all-TCP port-range filter. Explicit `--bpf`, non-TCP modes and VLAN scans keep their existing pass-through or unfiltered behavior. |
 | `src/pixie-threads.c` + `src/main.c` | CPU affinity actually enabled (was stubbed out; old code also pinned to `processor+1`, invalid on 4 cores). TX → even CPU, RX → odd CPU, taken modulo the process cpuset so `taskset` sharding works |
 | `src/output.c` | No `fflush(stdout)` per found port unless stdout is a real tty |
 
 New: `scripts/build-vps.sh`, `scripts/vps-tune.sh`, `scripts/run-sharded.sh`,
-`scripts/test-txopt.sh` (with `scripts/test-txopt.c`).
+`scripts/test-txopt.sh` (with `scripts/test-txopt.c`),
+`scripts/test-p2opt.sh` (with `scripts/test-p2opt.c`).
 
 Linux TX defaults to **AF_PACKET `sendmmsg()` batch -> libpcap**; the TX
 ring is not opened unless requested. `MASSCAN_TXRING=1` opts into the
@@ -143,18 +147,41 @@ space. Override the shard count with `MASSCAN_SHARDS=<n>` (clamped
 to 1..min(64, CPUs)). The launch lines print the full plan.
 
 **TCP-only scope and per-shard capture filter.** This launcher is
-intended for TCP port scans. For a plain TCP scan, each shard gets its
-own kernel/libpcap BPF filter:
+intended for TCP port scans. For the default open-only TCP scan each
+shard gets its own narrowed kernel/libpcap BPF filter:
+
+```text
+arp or icmp or icmp6 or (tcp and dst portrange <shard source-port block> and (tcp[13] & 0x12) = 0x12)
+```
+
+Example (4 shards): shard 1 gets `dst portrange 16384-24575`, shard 2
+`24576-32767`, and so on. The TCP flag test accepts only SYN+ACK replies
+(`0x12`), so closed-port RSTs are discarded in the kernel instead of
+being copied into this process's pcap ring and handled in userspace. ARP
+is kept for gateway resolution and for answering ARP requests for our
+IP; ICMP/ICMPv6 keeps NDP and the diagnostic handlers working. All other
+shards' TCP replies are still discarded by the kernel.
+
+The launcher automatically keeps the previous broader filter for modes
+that may need non-SYN-ACK TCP replies or raw packets:
 
 ```text
 arp or icmp or icmp6 or (tcp and dst portrange <shard source-port block>)
 ```
 
-Example (4 shards): shard 1 gets `dst portrange 16384-24575`, shard 2
-`24576-32767`, and so on. ARP is kept for gateway resolution and for
-answering ARP requests for our IP; ICMP/ICMPv6 keeps NDP and the
-diagnostic handlers working. All other shards' TCP replies are discarded
-by the kernel before they enter this process's pcap ring or userspace.
+This broad TCP fallback applies to `--banners`/`--banner`, `--rawudp`,
+protocol/banner handlers (`--heartbleed`, `--ticketbleed`, `--vuln`,
+`--http-*`, `--hello*`, `--script`, nmap payload/probe options),
+`--capture`, `--pcap`/`--pcap-filename`, `--packet-trace`/
+`--trace-packet`, config-file options (`--conf`/`--config`/`-c`), and
+`--resume`. Closed-port or `all` output (`--show closed`, `--show all`,
+`--output-status=open,closed`, etc.) needs RSTs and therefore also
+selects the broad all-TCP filter. `--output-noshow` only removes output
+categories and does not enable closed-port results, so it does not
+disable the narrowed filter. Open-only output such as `--open-only` or
+`--show open` keeps the narrowed SYN-ACK filter. The launch output states
+which filter is active and the reason when the broad fallback is used.
+
 `run-sharded.sh` inspects `--bpf`; a user-supplied filter is passed to
 every shard unchanged and no automatic filter is added. Non-TCP scan
 options or port prefixes (`U:`, `S:`, `O:`, `I:`), VLAN-tagged scans,
@@ -215,6 +242,39 @@ component microbenchmarks, not an end-to-end scan rate: overall TX CPU
 gain will be smaller because throttling, loop bookkeeping, batching and
 kernel/syscall work remain. Measure full scan throughput on the VPS.
 
+**Exact hash optimizations and kernel RST filtering.** These changes are
+also on by default in a normal build and in `run-sharded.sh`; none
+requires an environment flag. They are optimizations only, not a weaker
+hash or changed scan behavior:
+
+- `bash scripts/test-p2opt.sh` checks the BlackRock golden digest from
+  the pre-change implementation across 22 ranges (1 through
+  `1099511627775`), four seeds, and rounds 1, 2, 3, 4, 14, and 15; it
+  also exhaustively checks permutation/bounds and
+  `unshuffle(shuffle(i)) == i` for ranges through 4096 at 14 rounds. It
+  checks the standard 16-byte SipHash vector, 100,000 randomized
+  fixed-length word pairs against generic `siphash24()`, and 200,000
+  deterministic IPv4 SYN cookies against both generic SipHash and the
+  pre-change golden digest.
+- WSL x86_64 component timings (gcc `-O3 -march=native -DNDEBUG -flto`,
+  CPU time, best of five 2M-shuffle rounds) measured BlackRock at
+  **~87 ns → 72–73 ns per shuffle (~15–17% lower)** across ranges
+  1001, 65535, 16M, and `1e12`. The specialized inline 16-byte SipHash
+  measured **6.56 ns/hash**; the pre-change generic cookie component
+  measured **~10.3 ns** in the comparison oracle. These are component
+  numbers, not end-to-end pps; production cookie calls also include call
+  overhead, so measure the real workload on the VPS.
+- `bash scripts/test-run-sharded-shards.sh` covers the default narrowed
+  filter and the broad fallbacks for closed/all output, banners,
+  protocol handlers, pcap/tracing/config options, plus custom `--bpf`,
+  UDP, and VLAN pass-through/unfiltered cases. An isolated WSL veth
+  end-to-end run of the real script against ports 18080 (open) and
+  12345 (closed) completed normally, reported the narrowed SYN-ACK
+  filter, produced only the open-port result in the merged list, and
+  captured no scanner RST sent back to the closed port. The shard log
+  reported `found=1`, and the open-port entry was merged into the final
+  result list.
+
 Long port lists (thousands of ports) truncate when typed/pasted at the
 prompt — import them from a file instead. Four files ship in `scripts/`:
 `masscan_ports_tcp_part1.txt`, `masscan_ports_tcp_part2.txt`,
@@ -234,7 +294,9 @@ becomes a ~7 KB `-p` spec. Regression test:
 `bash scripts/test-run-sharded-ports.sh` and
 `bash scripts/test-run-sharded-shards.sh` (fake masscan, no scanning;
 the second covers CPU detection, shard plan, ports, shared seed, and
-per-shard/custom/unfiltered BPF selection). `bash scripts/test-txbatch.sh`
+narrowed/broad/custom/unfiltered BPF selection).
+`bash scripts/test-p2opt.sh` covers exact BlackRock and SipHash
+optimization equality. `bash scripts/test-txbatch.sh`
 compiles and runs the portable C unit tests for TX batching, partial
 sends, ordered fallback, direct-slot ownership/fallback, and automatic
 disable (no raw sockets). `bash scripts/test-txopt.sh` builds and runs
@@ -262,6 +324,8 @@ Scan time estimate: `time = addresses × ports × (retries+1) / rate + wait`.
 | + AF_PACKET TX ring (opt-in with `MASSCAN_TXRING=1`) | up to ~3× cumulative when CPU-bound |
 | + AF_PACKET sendmmsg TX batch (default Linux Ethernet TX path) | medium to large TX syscall/CPU savings; measure on the VPS |
 | + 5.4 cheaper per-packet TX (component microbenchmark only) | probe build ~2.06× faster, source selection ~14.6× faster; overall scan gain is smaller, measure on the VPS |
+| + exact P2 hashes (component microbenchmark only) | BlackRock shuffle ~87 → 72–73 ns (~15–17% lower); specialized 16-byte SipHash 6.56 ns vs ~10.3 ns generic cookie component; overall scan gain is smaller, measure on the VPS |
+| + SYN-ACK-only per-shard BPF (default open-only `run-sharded.sh`) | closed-port RST copies and userspace work removed; gain depends on closed-port share and CPU headroom, measure on the VPS |
 | If provider polices pps first | ~1.0–1.2× — nothing to gain, keep the accuracy anyway |
 
 Ceiling reminder: 60-byte probes ≈ 84 B on the wire incl. preamble/FCS,
@@ -272,11 +336,12 @@ so 500k pps ≈ 336 Mbps, 1M pps ≈ 672 Mbps.
 - **BlackRock rounds stay 14.** Fewer rounds is still a bijection but
   weakens randomization and can burst traffic into one subnet —
   practical accuracy loss on lossy paths.
-- **SipHash-24 SYN cookie stays.** Cheapening it lets spoofed
+- **SipHash-2-4 SYN cookie stays.** Cheapening it lets spoofed
   SYNACK/RST traffic inject false results. Only the non-security source
   IP/port selection within the configured range uses the cheap mixer in
   5.4; every actual cookie is still calculated and verified with the
-  unchanged SipHash formula.
+  unchanged SipHash-2-4 formula and output (the P2 change only
+  specializes the fixed 16-byte input in registers).
 - **No PF_RING DNA / DPDK.** Both need a supported physical NIC/driver;
   virtio-net vNICs cannot use them.
 - **No AF_PACKET RX ring / multi-RX workers.** RX still goes through

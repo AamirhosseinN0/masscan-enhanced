@@ -104,6 +104,73 @@ const unsigned char sbox[256] = {
 };
 
 /***************************************************************************
+ * Exact division by a run-time divisor. The original hot path used a
+ * hardware divide for every Feistel round. With a precomputed reciprocal,
+ * floor(n / d) is estimated as floor(n * recip / 2^64), which is either
+ * exact or one too small; one conditional subtraction corrects the result.
+ * The fallback keeps the original arithmetic on compilers without 128-bit
+ * integer support.
+ ***************************************************************************/
+#if defined(__SIZEOF_INT128__)
+static uint64_t
+blackrock_reciprocal(uint64_t divisor)
+{
+    if (divisor <= 1)
+        return 0;
+    return (uint64_t)(((((unsigned __int128)1) << 64) / divisor));
+}
+#endif
+
+static inline uint64_t
+blackrock_mod(uint64_t n, uint64_t divisor, uint64_t reciprocal)
+{
+#if defined(__SIZEOF_INT128__)
+    uint64_t quotient;
+    uint64_t remainder;
+
+    if (divisor <= 1)
+        return 0;
+
+    quotient = (uint64_t)((((unsigned __int128)n) * reciprocal) >> 64);
+    remainder = n - quotient * divisor;
+    if (remainder >= divisor)
+        remainder -= divisor;
+    return remainder;
+#else
+    (void)reciprocal;
+    return n % divisor;
+#endif
+}
+
+static inline uint64_t
+blackrock_divmod(uint64_t n, uint64_t divisor, uint64_t reciprocal,
+                 uint64_t *remainder)
+{
+#if defined(__SIZEOF_INT128__)
+    uint64_t quotient;
+    uint64_t rem;
+
+    if (divisor <= 1) {
+        *remainder = 0;
+        return divisor == 1 ? n : 0;
+    }
+
+    quotient = (uint64_t)((((unsigned __int128)n) * reciprocal) >> 64);
+    rem = n - quotient * divisor;
+    if (rem >= divisor) {
+        rem -= divisor;
+        quotient++;
+    }
+    *remainder = rem;
+    return quotient;
+#else
+    (void)reciprocal;
+    *remainder = n % divisor;
+    return n / divisor;
+#endif
+}
+
+/***************************************************************************
  ***************************************************************************/
 void
 blackrock_init(struct BlackRock *br, uint64_t range, uint64_t seed, unsigned rounds)
@@ -154,6 +221,12 @@ blackrock_init(struct BlackRock *br, uint64_t range, uint64_t seed, unsigned rou
     br->rounds = rounds;
     br->seed = seed;
     br->range = range;
+    br->a_recip = 0;
+    br->b_recip = 0;
+#if defined(__SIZEOF_INT128__)
+    br->a_recip = blackrock_reciprocal(br->a);
+    br->b_recip = blackrock_reciprocal(br->b);
+#endif
 }
 
 
@@ -190,20 +263,22 @@ READ(uint64_t r, uint64_t R, uint64_t seed)
  * Read that paper in order to understand this code.
  ***************************************************************************/
 static inline uint64_t
-ENCRYPT(unsigned r, uint64_t a, uint64_t b, uint64_t m, uint64_t seed)
+ENCRYPT(unsigned r, uint64_t a, uint64_t b,
+        uint64_t a_recip, uint64_t b_recip,
+        uint64_t m, uint64_t seed)
 {
     uint64_t L, R;
     unsigned j;
     uint64_t tmp;
 
-    L = m % a;
-    R = m / a;
+    R = blackrock_divmod(m, a, a_recip, &L);
 
     for (j=1; j<=r; j++) {
+        tmp = L + READ(j, R, seed);
         if (j & 1) {
-            tmp = (L + READ(j, R, seed)) % a;
+            tmp = blackrock_mod(tmp, a, a_recip);
         } else {
-            tmp = (L + READ(j, R, seed)) % b;
+            tmp = blackrock_mod(tmp, b, b_recip);
         }
         L = R;
         R = tmp;
@@ -269,9 +344,11 @@ blackrock_shuffle(const struct BlackRock *br, uint64_t m)
 {
     uint64_t c;
 
-    c = ENCRYPT(br->rounds, br->a, br->b, m, br->seed);
+    c = ENCRYPT(br->rounds, br->a, br->b, br->a_recip, br->b_recip,
+                m, br->seed);
     while (c >= br->range)
-        c = ENCRYPT(br->rounds, br->a, br->b,  c, br->seed);
+        c = ENCRYPT(br->rounds, br->a, br->b, br->a_recip, br->b_recip,
+                    c, br->seed);
 
     return c;
 }

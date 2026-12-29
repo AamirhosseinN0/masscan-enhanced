@@ -136,6 +136,19 @@ syn_cookie_ipv4( unsigned ip_them, unsigned port_them,
             unsigned ip_me, unsigned port_me,
             uint64_t entropy)
 {
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) \
+    && defined(__ORDER_LITTLE_ENDIAN__) \
+    && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    /*
+     * On little-endian hosts the generic siphash24(data, 16, x) sees four
+     * native unsigned values as two little-endian 64-bit message words and
+     * entropy as both key words. Build those words directly in registers;
+     * the 16-byte SipHash-2-4 result is unchanged.
+     */
+    uint64_t in0 = (uint64_t)ip_them | ((uint64_t)port_them << 32);
+    uint64_t in1 = (uint64_t)ip_me | ((uint64_t)port_me << 32);
+    return siphash24_2x64(in0, in1, entropy, entropy);
+#else
     unsigned data[4];
     uint64_t x[2];
 
@@ -147,6 +160,7 @@ syn_cookie_ipv4( unsigned ip_them, unsigned port_them,
     data[2] = ip_me;
     data[3] = port_me;
     return siphash24(data, sizeof(data), x);
+#endif
 }
 
 /***************************************************************************

@@ -164,16 +164,29 @@ check_eq() { # $1 = description, $2 = got, $3 = expected
     fi
 }
 
-check_auto_bpf() { # $1 = case name; every shard gets exactly its own TCP filter
+check_auto_bpf() { # $1 = case name; every shard gets narrowed SYN-ACK filter
     local name="$1" i n range got
     n="$(nrows)"
     for (( i=1; i<=n; i++ )); do
         range="$(row "$i" 5)"
         got="$(row "$i" 11)"
         check_eq "$name shard $i BPF" "$got" \
-            "arp or icmp or icmp6 or (tcp and dst portrange $range)"
+            "arp or icmp or icmp6 or (tcp and dst portrange $range and (tcp[13] & 0x12) = 0x12)"
     done
     check_eq "$name one BPF per shard" \
+        "$(col 12 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "1"
+}
+
+check_broad_bpf() { # $1 = case name; broader all-TCP filter retained when needed
+    local name="$1" i n range got
+    n="$(nrows)"
+    for (( i=1; i<=n; i++ )); do
+        range="$(row "$i" 5)"
+        got="$(row "$i" 11)"
+        check_eq "$name shard $i broad BPF" "$got" \
+            "arp or icmp or icmp6 or (tcp and dst portrange $range)"
+    done
+    check_eq "$name one broad BPF per shard" \
         "$(col 12 | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')" "1"
 }
 
@@ -315,9 +328,9 @@ check_eq "N-cap64 last shard phase" "$(row 64 2)" "64/64"
 check_eq "N-cap64 last port range" "$(row 64 5)" "48640-49151"
 check_eq "N-cap64 rate sum" "$(col 4 | awk '{ for (i=1;i<=NF;i++) s+=$i } END { print s }')" "640000"
 check_eq "N-cap64 first shard BPF" "$(row 1 11)" \
-    "arp or icmp or icmp6 or (tcp and dst portrange 16384-16895)"
+    "arp or icmp or icmp6 or (tcp and dst portrange 16384-16895 and (tcp[13] & 0x12) = 0x12)"
 check_eq "N-cap64 last shard BPF" "$(row 64 11)" \
-    "arp or icmp or icmp6 or (tcp and dst portrange 48640-49151)"
+    "arp or icmp or icmp6 or (tcp and dst portrange 48640-49151 and (tcp[13] & 0x12) = 0x12)"
 
 # --- Case P: stale shard files from a previous run are removed -------------
 reset_case
@@ -384,6 +397,78 @@ if grep -q "automatic per-shard kernel BPF skipped (non-TCP port specifier)" "$W
 else
     echo "FAIL T-udp launch summary missing unfiltered note" >&2; FAILURES=$((FAILURES + 1))
 fi
+
+# --- Case U: explicit open-only remains eligible for SYN-ACK narrowing ----
+reset_case; STUB_NPROC=4 run_cli "$WORK/logU.txt" 400000 outU 127.0.0.1 -p80 \
+    --open-only
+build_plan
+check_auto_bpf "U-open-only"
+if grep -q "open-only TCP scan.*SYN-ACK replies only" "$WORK/logU.txt"; then
+    echo "PASS U-open-only launch summary notes kernel SYN-ACK narrowing"
+else
+    echo "FAIL U-open-only launch summary missing narrowed-filter note" >&2
+    FAILURES=$((FAILURES + 1))
+fi
+
+# --- Case V: --show closed <value> needs RSTs, so keep the broad filter ---
+reset_case; STUB_NPROC=4 run_cli "$WORK/logV.txt" 400000 outV 127.0.0.1 -p80 \
+    --show closed
+build_plan
+check_broad_bpf "V-show-closed"
+if grep -q "broad filter because closed-port output requested" "$WORK/logV.txt"; then
+    echo "PASS V-show-closed launch summary explains broad fallback"
+else
+    echo "FAIL V-show-closed launch summary missing broad-fallback note" >&2
+    FAILURES=$((FAILURES + 1))
+fi
+
+# --- Case W: equals form with closed included also keeps broad filter ------
+reset_case; STUB_NPROC=4 run_cli "$WORK/logW.txt" 400000 outW 127.0.0.1 -p80 \
+    --output-status=open,closed
+build_plan
+check_broad_bpf "W-output-status-closed"
+
+# --- Case X: banners need all TCP replies, so keep the broad filter --------
+reset_case; STUB_NPROC=4 run_cli "$WORK/logX.txt" 400000 outX 127.0.0.1 -p80 \
+    --banners
+build_plan
+check_broad_bpf "X-banners"
+if grep -q "broad filter because banner or protocol-specific TCP handling" "$WORK/logX.txt"; then
+    echo "PASS X-banners launch summary explains broad fallback"
+else
+    echo "FAIL X-banners launch summary missing broad-fallback note" >&2
+    FAILURES=$((FAILURES + 1))
+fi
+
+# --- Case Y: raw capture/tracing/config also disable the narrowing ---------
+reset_case; STUB_NPROC=4 run_cli "$WORK/logY.txt" 400000 outY 127.0.0.1 -p80 \
+    --pcap=capture.pcap --packet-trace
+build_plan
+check_broad_bpf "Y-capture-trace"
+
+# --- Case Z: --show open (without closed) stays narrowed -------------------
+reset_case; STUB_NPROC=4 run_cli "$WORK/logZ.txt" 400000 outZ 127.0.0.1 -p80 \
+    --show=open
+build_plan
+check_auto_bpf "Z-show-open"
+
+# --- Case AA: protocol-specific banner options keep the broad filter ------
+reset_case; STUB_NPROC=4 run_cli "$WORK/logAA.txt" 400000 outAA 127.0.0.1 -p443 \
+    --heartbleed
+build_plan
+check_broad_bpf "AA-heartbleed"
+
+# --- Case AB: closed-output values are case-insensitive like masscan ------
+reset_case; STUB_NPROC=4 run_cli "$WORK/logAB.txt" 400000 outAB 127.0.0.1 -p80 \
+    --show CLOSED
+build_plan
+check_broad_bpf "AB-show-closed-uppercase"
+
+# --- Case AC: attached single-dash config-file option also keeps broad ----
+reset_case; STUB_NPROC=4 run_cli "$WORK/logAC.txt" 400000 outAC 127.0.0.1 -p80 \
+    -cplan.conf
+build_plan
+check_broad_bpf "AC-attached-config"
 
 if [ "$FAILURES" -ne 0 ]; then
     echo "RESULT: $FAILURES shard-plan case(s) FAILED" >&2

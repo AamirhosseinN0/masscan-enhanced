@@ -13,15 +13,18 @@
 # responses.
 #
 # TCP-only scope: this launcher and its automatic capture filter are for
-# TCP port scans. For a plain TCP scan each shard gets a kernel/libpcap
-# BPF filter:
+# TCP port scans. For the default open-only TCP scan (-p..., no banners)
+# each shard gets a narrowed kernel/libpcap BPF filter:
+#   arp or icmp or icmp6 or (tcp and dst portrange <shard src-ports>
+#                            and (tcp[13] & 0x12) = 0x12)
+# so only SYN-ACK replies enter userspace and closed-port RSTs are dropped
+# in the kernel. ARP/NDP still work. Modes that need closed-port or banner
+# TCP traffic automatically keep the broader all-TCP port-range filter:
 #   arp or icmp or icmp6 or (tcp and dst portrange <shard src-ports>)
-# so ARP/NDP still work, while TCP replies for other shards' source ports
-# never enter this shard's pcap ring or userspace. A user-supplied --bpf
-# is passed unchanged and no automatic filter is added. Non-TCP scan
-# options/port prefixes, VLAN-tagged scans, and custom --bpf deliberately
-# fall back to unfiltered capture so the script cannot filter out valid
-# replies.
+# A user-supplied --bpf is passed unchanged and no automatic filter is
+# added. Non-TCP scan options/port prefixes, VLAN-tagged scans, and custom
+# --bpf deliberately fall back to unfiltered capture so the script cannot
+# filter out valid replies.
 #
 # CPU count: nproc (respects affinity/cgroup limits) -> getconf
 # _NPROCESSORS_ONLN -> /proc/cpuinfo -> 1. Optional MASSCAN_SHARDS
@@ -659,14 +662,29 @@ TOTAL_PROBES="$(awk -v a="$TOTAL_IPS" -v b="$TOTAL_PORTS" 'BEGIN{ printf "%.0f",
 # --- per-shard kernel capture filter (TCP port scans only) ----------------
 # Each shard owns a disjoint source-port block. In the kernel, keep ARP
 # (gateway resolution and replies to ARP for us), ICMP/ICMPv6 (NDP for
-# IPv6 and diagnostic handlers), and only the TCP replies whose
-# destination port is this shard's source-port block. Never override an
-# explicit --bpf, and stay unfiltered for anything that is not a plain
-# TCP scan (accuracy first: unfiltered is slower, not wrong).
+# IPv6 and diagnostic handlers), and only TCP replies whose destination
+# port is this shard's source-port block. The default open-only scan also
+# requires SYN+ACK in the reply, so closed-port RSTs are discarded by the
+# kernel instead of being copied and processed in userspace. Banner,
+# closed-port-output, raw-capture/trace/config paths automatically keep
+# the broader all-TCP filter. Never override an explicit --bpf, and stay
+# unfiltered for anything that is not a plain TCP scan (accuracy first:
+# unfiltered is slower, not wrong).
 SCAN_HAS_BPF=0
 SCAN_BPF_SKIP=""
+SCAN_BPF_SYNACK_ONLY=1
+BPF_BROAD_REASON=""
 _prev_port=0
+_prev_output_show=0
 for _tok in "$@"; do
+    if [ "$_prev_output_show" = 1 ]; then
+        case "$_tok" in
+            *[Cc][Ll][Oo][Ss][Ee]*|*[Aa][Ll][Ll]*)
+                SCAN_BPF_SYNACK_ONLY=0
+                BPF_BROAD_REASON="${BPF_BROAD_REASON:-closed-port output requested}" ;;
+        esac
+        _prev_output_show=0
+    fi
     if [ "$_prev_port" = 1 ]; then
         case "$_tok" in
             *[UuSsOoIi]:*) SCAN_BPF_SKIP="${SCAN_BPF_SKIP:-non-TCP port specifier}" ;;
@@ -675,6 +693,24 @@ for _tok in "$@"; do
     fi
     case "$_tok" in
         --bpf|--bpf=*) SCAN_HAS_BPF=1 ;;
+        --output-show|--output-status|--show) _prev_output_show=1 ;;
+        --output-show=*|--output-status=*|--show=*)
+            case "${_tok#*=}" in
+                *[Cc][Ll][Oo][Ss][Ee]*|*[Aa][Ll][Ll]*)
+                    SCAN_BPF_SYNACK_ONLY=0
+                    BPF_BROAD_REASON="${BPF_BROAD_REASON:-closed-port output requested}" ;;
+            esac ;;
+        --banners|--banners=*|--banner|--banner=*|--rawudp|--rawudp=*|\
+        --heartbleed|--ticketbleed|--vuln|--vuln=*|--hello*|--http-*|\
+        --capture|--capture=*|--script|--script=*|--nmap-service-probes|\
+        --nmap-service-probes=*|--nmap-payloads|--nmap-payloads=*)
+            SCAN_BPF_SYNACK_ONLY=0
+            BPF_BROAD_REASON="${BPF_BROAD_REASON:-banner or protocol-specific TCP handling}" ;;
+        --pcap|--pcap=*|--pcap-filename|--pcap-filename=*|\
+        --packet-trace|--trace-packet|--conf|--conf=*|--config|--config=*|\
+        --resume|--resume=*|-c|-c*)
+            SCAN_BPF_SYNACK_ONLY=0
+            BPF_BROAD_REASON="${BPF_BROAD_REASON:-raw capture, tracing, or config-file options}" ;;
         --vlan|--adapter-vlan|--vlan=*|--adapter-vlan=*)
             SCAN_BPF_SKIP="${SCAN_BPF_SKIP:-VLAN-tagged scan}" ;;
         --ping|--ping-sweep|--udp-ports|--udp-port|--oprotos|--oproto|--arp|--arpscan|\
@@ -698,11 +734,16 @@ if [ "$SCAN_HAS_BPF" = 1 ]; then
     BPF_NOTE="user --bpf supplied: passed unchanged to every shard; no automatic per-shard filter"
 elif [ -n "$SCAN_BPF_SKIP" ]; then
     BPF_NOTE="automatic per-shard kernel BPF skipped ($SCAN_BPF_SKIP): capturing unfiltered"
+elif [ "$SCAN_BPF_SYNACK_ONLY" = 1 ]; then
+    for (( _i=1; _i<=SHARDS; _i++ )); do
+        SHARD_BPF[$_i]="arp or icmp or icmp6 or (tcp and dst portrange ${SHARD_PORTRANGE[$_i]} and (tcp[13] & 0x12) = 0x12)"
+    done
+    BPF_NOTE="per-shard kernel BPF enabled (default open-only TCP scan): ARP + ICMP/ICMPv6 + each shard's SYN-ACK replies only (closed-port RSTs filtered in kernel)"
 else
     for (( _i=1; _i<=SHARDS; _i++ )); do
         SHARD_BPF[$_i]="arp or icmp or icmp6 or (tcp and dst portrange ${SHARD_PORTRANGE[$_i]})"
     done
-    BPF_NOTE="per-shard kernel BPF enabled (TCP-only scan): ARP + ICMP/ICMPv6 + each shard's own TCP reply port range"
+    BPF_NOTE="per-shard kernel BPF enabled (TCP-only scan; broad filter because ${BPF_BROAD_REASON:-non-default TCP handling}): ARP + ICMP/ICMPv6 + each shard's own TCP reply port range (all TCP flags)"
 fi
 
 # Effective retries: built-in default 2 (see launches below), overridden
