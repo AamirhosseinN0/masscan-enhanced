@@ -1,6 +1,8 @@
 #ifndef RAWSOCK_ADAPTER_H
 #define RAWSOCK_ADAPTER_H
 
+#include <stdint.h>
+
 struct txbatch;
 
 struct Adapter
@@ -35,6 +37,13 @@ struct Adapter
     void *tx_batch_msgs;      /* struct mmsghdr[tx_batch slots] */
     int tx_batch_fd;          /* sendmmsg socket, -1 if none */
     char tx_ifname[64];       /* interface name for runtime ring fallback */
+
+    /* TX loss-audit counters (counters only; zero-initialized by the
+     * CALLOC in rawsock_init_adapter()). Read once at exit in main.c. */
+    uint64_t tx_fallback_pkts;        /* packets sent/attempted via libpcap fallback */
+    uint64_t tx_fallback_failed;      /* fallback sendpacket attempts that failed */
+    uint64_t txbatch_fallback_events; /* TXBATCH_EVENT_FALLBACK notifications */
+    uint64_t txbatch_disabled_events; /* TXBATCH_EVENT_DISABLED notifications */
 };
 
 

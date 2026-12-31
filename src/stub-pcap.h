@@ -95,6 +95,25 @@ struct pcap_pkthdr {
 #endif
 };
 
+/* Capture statistics filled in by pcap_stats(). This matches the
+ * libpcap ABI layout: ps_recv is packets handed to us by the kernel
+ * (filter-passing, including ones later dropped from the ring),
+ * ps_drop is filter-passing packets dropped because the ring buffer
+ * was full, and ps_ifdrop is kernel/interface drops (best effort). */
+struct pcap_stat {
+    unsigned int ps_recv;
+    unsigned int ps_drop;
+    unsigned int ps_ifdrop;
+#ifdef _WIN32
+    /* Canonical Windows libpcap appends ps_capt/ps_sent/ps_netdrop (24-byte
+     * struct). Pad to match so a build that fills them cannot overflow our
+     * caller's buffer; we never read these fields. */
+    unsigned int ps_capt_reserved;
+    unsigned int ps_sent_reserved;
+    unsigned int ps_netdrop_reserved;
+#endif
+};
+
 
 /*
  * This block is for function declarations. Consult the libpcap
@@ -113,6 +132,7 @@ typedef void *      (*PCAP_OPEN_LIVE)(const char *devicename, unsigned snap_leng
 typedef void        (*PCAP_FREEALLDEVS)(pcap_if_t *alldevs);
 typedef pcap_t *    (*PCAP_OPEN_OFFLINE)(const char *fname, char *errbuf);
 typedef int         (*PCAP_SENDPACKET)(pcap_t *p, const unsigned char *buf, int size);
+typedef int         (*PCAP_STATS)(pcap_t *p, struct pcap_stat *ps);
 typedef const unsigned char *(*PCAP_NEXT)(pcap_t *p, struct pcap_pkthdr *h);
 typedef int         (*PCAP_SETDIRECTION)(pcap_t *, pcap_direction_t);
 typedef const char *(*PCAP_DATALINK_VAL_TO_NAME)(int dlt);
@@ -183,6 +203,7 @@ struct PcapFunctions {
     
     PCAP_OPEN_OFFLINE       open_offline;
     PCAP_SENDPACKET         sendpacket;
+    PCAP_STATS              stats;
     PCAP_NEXT               next;
     PCAP_SETDIRECTION       setdirection;
     PCAP_DATALINK_VAL_TO_NAME datalink_val_to_name;

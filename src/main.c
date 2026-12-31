@@ -156,6 +156,25 @@ struct ThreadPair {
     uint64_t *total_tcbs;
     uint64_t *total_syns;
 
+    /* C-side loss-audit counters. The rx_* and pcap_* fields are written
+     * only by receive_thread() (it owns the pcap handle); the zeroed
+     * parms_array in main_scan() starts them at 0. Everything else only
+     * reads them, once, at exit. Counters only: no packet-path decision
+     * depends on them. */
+    uint64_t rx_total;          /* successful rawsock_recv_packet() calls */
+    uint64_t rx_null;           /* rawsock_recv_packet() returned nonzero (timeout/err) */
+    uint64_t rx_oversize;       /* length > 1514 */
+    uint64_t rx_parse_fail;     /* preprocess_frame() rejected the frame */
+    uint64_t rx_not_my_ip;      /* destination IP is not ours */
+    uint64_t rx_not_my_port;    /* destination port is not ours (UDP/TCP/generic sites) */
+    uint64_t rx_bad_cookie;     /* SYN-cookie mismatch on SYNACK/RST */
+    uint64_t rx_dedup;          /* duplicate response (ARP or TCP) */
+    uint64_t rx_unhandled;      /* default: unhandled parsed.found type */
+    uint64_t pcap_ps_recv;      /* last pcap_stats() ps_recv snapshot */
+    uint64_t pcap_ps_drop;      /* last pcap_stats() ps_drop snapshot */
+    uint64_t pcap_ps_ifdrop;    /* last pcap_stats() ps_ifdrop snapshot */
+    unsigned pcap_stats_ok;     /* at least one pcap_stats() snapshot succeeded */
+
     size_t thread_handle_xmit;
     size_t thread_handle_recv;
 };
@@ -546,6 +565,32 @@ is_ipv6_multicast(ipaddress ip_me)
 
 
 /***************************************************************************
+ * Snapshot the libpcap ring statistics into the ThreadPair. Called only
+ * from receive_thread(), which owns the pcap handle, so no locking is
+ * needed on the snapshot fields. Counters only: if pcap_stats is
+ * unavailable (missing symbol / null wrapper returning -1) the fields
+ * simply stay at their previous values and pcap_stats_ok stays 0.
+ ***************************************************************************/
+static void
+rx_snapshot_pcap_stats(struct ThreadPair *parms)
+{
+    struct pcap_stat ps;
+
+    /* PF_RING aliases its handle into adapter->pcap (rawsock.c), so a
+     * libpcap pcap_stats() on it would be type confusion; skip stats there. */
+    if (parms->adapter == NULL || parms->adapter->ring != NULL ||
+        parms->adapter->pcap == NULL || PCAP.stats == NULL)
+        return;
+    if (PCAP.stats(parms->adapter->pcap, &ps) == 0) {
+        parms->pcap_ps_recv = ps.ps_recv;
+        parms->pcap_ps_drop = ps.ps_drop;
+        parms->pcap_ps_ifdrop = ps.ps_ifdrop;
+        parms->pcap_stats_ok = 1;
+    }
+}
+
+
+/***************************************************************************
  *
  * Asynchronous receive thread
  *
@@ -807,8 +852,12 @@ receive_thread(void *v)
         if (err != 0) {
             if (tcpcon)
                 tcpcon_timeouts(tcpcon, (unsigned)time(0), 0);
+            parms->rx_null++;
             continue;
         }
+        parms->rx_total++;
+        if ((parms->rx_total & 0xFFFF) == 0)
+            rx_snapshot_pcap_stats(parms);
         
 
         /*
@@ -820,8 +869,10 @@ receive_thread(void *v)
             tcpcon_timeouts(tcpcon, secs, usecs);
         }
 
-        if (length > 1514)
+        if (length > 1514) {
+            parms->rx_oversize++;
             continue;
+        }
 
         /*
          * "Preprocess" the response packet. This means to go through and
@@ -829,8 +880,10 @@ receive_thread(void *v)
          * some fields, like IP address and port numbers.
          */
         x = preprocess_frame(px, length, data_link, &parsed);
-        if (!x)
+        if (!x) {
+            parms->rx_parse_fail++;
             continue; /* corrupt packet */
+        }
         ip_me = parsed.dst_ip;
         ip_them = parsed.src_ip;
         port_me = parsed.port_dst;
@@ -850,6 +903,7 @@ receive_thread(void *v)
                     stack_ndpv6_incoming_request(stack, &parsed, px, length);
                 }
             }
+            parms->rx_not_my_ip++;
             continue;
         }
 
@@ -914,8 +968,10 @@ receive_thread(void *v)
                         break;
 
                     /* Ignore duplicates */
-                    if (dedup_is_duplicate(dedup, ip_them, 0, ip_me, 0))
+                    if (dedup_is_duplicate(dedup, ip_them, 0, ip_me, 0)) {
+                        parms->rx_dedup++;
                         continue;
+                    }
 
                     /* ...everything good, so now report this response */
                     arp_recv_response(out, secs, px, length, &parsed);
@@ -924,8 +980,10 @@ receive_thread(void *v)
                 continue;
             case FOUND_UDP:
             case FOUND_DNS:
-                if (!is_nic_port(masscan, port_me))
+                if (!is_nic_port(masscan, port_me)) {
+                    parms->rx_not_my_port++;
                     continue;
+                }
                 if (parms->masscan->nmap.packet_trace)
                     packet_trace(stdout, parms->pt_start, px, length, 0);
                 handle_udp(out, secs, px, length, &parsed, entropy);
@@ -948,20 +1006,25 @@ receive_thread(void *v)
                  * traffic never pays for the SipHash SYN-cookie computation.
                  * The SYN-cookie calculation itself is unchanged.
                  */
-                if (!is_my_port(stack->src, port_me))
+                if (!is_my_port(stack->src, port_me)) {
+                    parms->rx_not_my_port++;
                     continue;
+                }
                 cookie = syn_cookie(ip_them, port_them, ip_me, port_me, entropy) & 0xFFFFFFFF;
                 /* fall down to below */
                 break;
             default:
+                parms->rx_unhandled++;
                 continue;
         }
 
 
         /* verify: my port number (TCP already checked before its cookie;
          * keep this for the non-TCP paths that fall through to here) */
-        if (!is_my_port(stack->src, port_me))
+        if (!is_my_port(stack->src, port_me)) {
+            parms->rx_not_my_port++;
             continue;
+        }
         if (parms->masscan->nmap.packet_trace)
             packet_trace(stdout, parms->pt_start, px, length, 0);
 
@@ -1000,6 +1063,7 @@ receive_thread(void *v)
                     ipaddress_formatted_t fmt = ipaddress_fmt(ip_them);
                     LOG(2, "%s - bad cookie: ackno=0x%08x expected=0x%08x\n",
                         fmt.string, seqno_me-1, cookie);
+                    parms->rx_bad_cookie++;
                     continue;
                 }
                 if (tcb == NULL) {
@@ -1088,12 +1152,15 @@ receive_thread(void *v)
                 ipaddress_formatted_t fmt = ipaddress_fmt(ip_them);
                 LOG(2, "%s - bad cookie: ackno=0x%08x expected=0x%08x\n",
                     fmt.string, seqno_me-1, cookie);
+                parms->rx_bad_cookie++;
                 continue;
             }
 
             /* verify: ignore duplicates */
-            if (dedup_is_duplicate(dedup, ip_them, port_them, ip_me, port_me))
+            if (dedup_is_duplicate(dedup, ip_them, port_them, ip_me, port_me)) {
+                parms->rx_dedup++;
                 continue;
+            }
 
             /* keep statistics on number received */
             if (TCP_IS_SYNACK(px, parsed.transport_offset))
@@ -1131,6 +1198,7 @@ receive_thread(void *v)
     }
 
 
+    rx_snapshot_pcap_stats(parms);
     LOG(1, "[+] exiting receive thread #%u                    \n", parms->nic_index);
     
     /*
@@ -1182,6 +1250,89 @@ static void control_c_handler(int x)
 }
 
 
+
+
+/***************************************************************************
+ * Print the one-line C-side loss audit aggregating every ThreadPair
+ * (and its adapter). Counters only: plain reads, no locks, so this is
+ * also safe as a best-effort dump just before a forced exit while the
+ * threads may still be running. attempts/found follow the NULL guards
+ * used by the status aggregation in main_scan(). NOTE: this line must
+ * never contain the percent-done marker that run-sharded.sh parses
+ * from real status lines.
+ ***************************************************************************/
+static void
+print_loss_audit(struct ThreadPair *parms_array, unsigned nic_count)
+{
+    uint64_t attempts = 0;
+    uint64_t found = 0;
+    uint64_t rx_total = 0;
+    uint64_t rx_null = 0;
+    uint64_t rx_oversize = 0;
+    uint64_t rx_parse_fail = 0;
+    uint64_t rx_not_my_ip = 0;
+    uint64_t rx_not_my_port = 0;
+    uint64_t rx_bad_cookie = 0;
+    uint64_t rx_dedup = 0;
+    uint64_t rx_unhandled = 0;
+    uint64_t pcap_recv = 0;
+    uint64_t pcap_drop = 0;
+    uint64_t pcap_ifdrop = 0;
+    uint64_t tx_fallback_pkts = 0;
+    uint64_t tx_fallback_failed = 0;
+    uint64_t txbatch_fallback_events = 0;
+    uint64_t txbatch_disabled = 0;
+    unsigned i;
+
+    for (i=0; i<nic_count; i++) {
+        struct ThreadPair *parms = &parms_array[i];
+
+        if (parms->total_syns)
+            attempts += *parms->total_syns;
+        if (parms->total_synacks)
+            found += *parms->total_synacks;
+
+        rx_total += parms->rx_total;
+        rx_null += parms->rx_null;
+        rx_oversize += parms->rx_oversize;
+        rx_parse_fail += parms->rx_parse_fail;
+        rx_not_my_ip += parms->rx_not_my_ip;
+        rx_not_my_port += parms->rx_not_my_port;
+        rx_bad_cookie += parms->rx_bad_cookie;
+        rx_dedup += parms->rx_dedup;
+        rx_unhandled += parms->rx_unhandled;
+        pcap_recv += parms->pcap_ps_recv;
+        pcap_drop += parms->pcap_ps_drop;
+        pcap_ifdrop += parms->pcap_ps_ifdrop;
+
+        if (parms->adapter != NULL) {
+            tx_fallback_pkts += parms->adapter->tx_fallback_pkts;
+            tx_fallback_failed += parms->adapter->tx_fallback_failed;
+            txbatch_fallback_events += parms->adapter->txbatch_fallback_events;
+            txbatch_disabled += parms->adapter->txbatch_disabled_events;
+        }
+    }
+
+    LOG(0, "[-] loss-audit: attempts=%llu found=%llu rx=%llu rx_null=%llu oversize=%llu parse_fail=%llu not_my_ip=%llu not_my_port=%llu bad_cookie=%llu dedup=%llu unhandled=%llu pcap_recv=%llu pcap_drop=%llu pcap_ifdrop=%llu tx_fallback_pkts=%llu tx_fallback_failed=%llu txbatch_fallback_events=%llu txbatch_disabled=%llu\n",
+        (unsigned long long)attempts,
+        (unsigned long long)found,
+        (unsigned long long)rx_total,
+        (unsigned long long)rx_null,
+        (unsigned long long)rx_oversize,
+        (unsigned long long)rx_parse_fail,
+        (unsigned long long)rx_not_my_ip,
+        (unsigned long long)rx_not_my_port,
+        (unsigned long long)rx_bad_cookie,
+        (unsigned long long)rx_dedup,
+        (unsigned long long)rx_unhandled,
+        (unsigned long long)pcap_recv,
+        (unsigned long long)pcap_drop,
+        (unsigned long long)pcap_ifdrop,
+        (unsigned long long)tx_fallback_pkts,
+        (unsigned long long)tx_fallback_failed,
+        (unsigned long long)txbatch_fallback_events,
+        (unsigned long long)txbatch_disabled);
+}
 
 
 /***************************************************************************
@@ -1521,6 +1672,8 @@ main_scan(struct Masscan *masscan)
 
         if (time(0) - now - 10 > masscan->wait) {
             LOG(0, "[-] Passed the wait window but still running, forcing exit...\n");
+            /* Best effort: threads may still be running; plain reads only. */
+            print_loss_audit(parms_array, masscan->nic_count);
             exit(0);
         }
 
@@ -1572,6 +1725,8 @@ main_scan(struct Masscan *masscan)
      * Now cleanup everything
      */
     status_finish(&status);
+
+    print_loss_audit(parms_array, masscan->nic_count);
 
     if (!masscan->output.is_status_updates) {
         uint64_t usec_now = pixie_gettime();

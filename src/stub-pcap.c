@@ -296,6 +296,19 @@ static void null_PCAP_FREECODE(struct bpf_program *fp)
 #endif
     UNUSEDPARM(fp);
 }
+/* pcap_stats() is counters-only: returning -1 (and zeroing the struct)
+ * tells the caller that statistics are unavailable, without affecting
+ * any packet path. */
+static int null_PCAP_STATS(pcap_t *p, struct pcap_stat *ps)
+{
+#ifdef STATICPCAP
+    return pcap_stats(p, ps);
+#endif
+    UNUSEDPARM(p);
+    if (ps != NULL)
+        memset(ps, 0, sizeof(*ps));
+    return -1;
+}
 static const char *null_PCAP_DEV_NAME(const pcap_if_t *dev)
 {
     return dev->name;
@@ -446,6 +459,18 @@ pl->func_err=0, pl->datalink = null_##PCAP_DATALINK;
     
     DOLINK(PCAP_OPEN_OFFLINE    , open_offline);
     DOLINK(PCAP_SENDPACKET      , sendpacket);
+    {
+        /* The DOLINK macros above/below set func_err=1 when a symbol is
+         * missing, which would clear is_available at the end of this
+         * function. pcap_stats() is counters-only and optional for the
+         * packet path, so restore func_err: a missing pcap_stats must
+         * not disable libpcap. When the symbol is present (the normal
+         * case; pcap_stats is ancient in libpcap and wpcap) this is
+         * identical to a plain DOLINK. */
+        unsigned saved_func_err = pl->func_err;
+        DOLINK(PCAP_STATS           , stats);
+        pl->func_err = saved_func_err;
+    }
     DOLINK(PCAP_NEXT            , next);
     DOLINK(PCAP_SETDIRECTION    , setdirection);
     DOLINK(PCAP_DATALINK_VAL_TO_NAME , datalink_val_to_name);

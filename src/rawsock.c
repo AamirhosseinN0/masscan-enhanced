@@ -345,8 +345,15 @@ rawsock_txbatch_fallback(
 {
     struct Adapter *adapter = (struct Adapter *)v_adapter;
 
-    if (adapter->pcap != NULL)
-        (void)PCAP.sendpacket(adapter->pcap, data, (int)length);
+    /* Count the attempt. A NULL pcap handle counts as a failure too:
+     * the packet was definitely not sent. */
+    adapter->tx_fallback_pkts++;
+    if (adapter->pcap != NULL) {
+        if (PCAP.sendpacket(adapter->pcap, data, (int)length) != 0)
+            adapter->tx_fallback_failed++;
+    } else {
+        adapter->tx_fallback_failed++;
+    }
 }
 
 static void
@@ -360,9 +367,11 @@ rawsock_txbatch_notify(
     struct Adapter *adapter = (struct Adapter *)v_adapter;
 
     if (event == TXBATCH_EVENT_FALLBACK) {
+        adapter->txbatch_fallback_events++;
         LOG(0, "[-] if(%s): AF_PACKET sendmmsg accepted %u/%u packets: %s; sending the unsent packets via libpcap TX\n",
             adapter->tx_ifname, sent, total, strerror(error));
     } else if (event == TXBATCH_EVENT_DISABLED) {
+        adapter->txbatch_disabled_events++;
         LOG(0, "[-] if(%s): AF_PACKET sendmmsg TX disabled after repeated failures; using libpcap TX\n",
             adapter->tx_ifname);
     }
