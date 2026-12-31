@@ -205,7 +205,11 @@ default-route interface). Each snapshot contains:
   qdisc, with detail lines only for nonzero drops/backlogs;
 - nonzero matching `ethtool -S` driver counters for drops, misses,
   errors, FIFO/overrun, throttling, backlog, busy, and bandwidth
-  allowance/queue drops when the driver exposes them.
+  allowance/queue drops when the driver exposes them;
+- loss-audit counters (default on, `MASSCAN_LOSS_AUDIT=0` disables):
+  `softnet:` processed/dropped/time_squeeze summed over CPUs from
+  `/proc/net/softnet_stat` (hex columns 1/2/3), and `cpu:` total/steal
+  jiffies from `/proc/stat` (steal delta % = host descheduling vCPUs).
 
 The RX counters are read from the guest interface **before** the
 per-shard BPF filters. If this file shows RX traffic (and/or non-zero
@@ -225,7 +229,41 @@ line next to the mean pps:
 interface RX/TX packet drops since the previous sample, `miss` is RX
 missed, `qdrop` is the qdisc drop increase, and `qback` is the current
 maximum qdisc backlog in bytes/packets. The detailed cumulative counters
-remain in `<name>.netstat.log`.
+remain in `<name>.netstat.log`. The loss audit adds `sd=` (softnet
+backlog drops) and `sqz=` (softnet time_squeeze) per sample, a
+`cumdrop(...)` cumulative total that appears only once any drop counter
+has moved, and a periodic `loss_cum:` line in the netstat log.
+
+**Loss audit: proving zero-drop and locating the bottleneck.** At normal
+finish and on interruption, `run-sharded.sh` prints an end-of-scan
+`=== loss audit ===` block (also appended to `<name>.netstat.log`) with
+every counter's **delta since scan start** and a verdict naming the
+source. The binary prints a matching one-line summary to
+`<name>.shards.log` at exit (`[-] loss-audit: attempts=... found=...
+pcap_drop=... tx_fallback_failed=...`), including libpcap ring drops
+(`pcap_drop`, Linux `ps_drop`) and per-class RX reject counts
+(parse failures, not-my-IP/port, bad SYN-cookie, duplicates) that guest
+counters cannot see. Reading a nonzero delta:
+
+| Counter (delta > 0) | Bottleneck |
+|---|---|
+| `tx_qdisc_dropped` | TX queue full: driver/virtqueue not draining (steal burst, one hot TX queue) |
+| `tx_driver_dropped` | virtio TX path saturated (`xmit_skb` failure) |
+| `rx_driver_dropped`, `rx_missed` | virtio RX ring/alloc-refill failure: guest RX falling behind |
+| `softnet_dropped` | kernel RX backlog full (`net.core.netdev_max_backlog`) |
+| `softnet_time_squeeze` | NAPI budget exhausted with work left: precursor warning, not itself a drop |
+| `steal` % high | hypervisor descheduling vCPUs: explains simultaneous TX/RX bursts and pps dips |
+| binary `pcap_drop` > 0 (guest counters flat) | libpcap RX ring full: receive thread not draining fast enough |
+| binary `tx_fallback_failed` > 0 | sendmmsg failed AND libpcap fallback failed: packets lost inside masscan |
+| binary `bad_cookie`/`parse_fail` rising | replies arriving but rejected in userspace (wrong shard port range/BPF would show as `not_my_port`) |
+
+`verdict: CLEAN` means zero increments in all guest drop counters over
+the scan window. Guest counters cannot see provider/host-side policer
+drops after packets leave the guest, so the full proof standard is:
+**CLEAN verdict + empty diff on a golden low-rate retest** (same target
+list at a known-safe rate, results diffed). If guest counters are clean
+but a controlled receiver sees fewer arrivals than packets sent, the
+loss is off-guest (provider fabric) — no guest counter can show it.
 
 **TX batching on by default.** On Ethernet adapters, Linux transmit opens
 a TX-only AF_PACKET `SOCK_RAW` socket (protocol 0, so it receives no

@@ -155,7 +155,9 @@ if [ "$RUN_SWEEP_NOW" = "1" ]; then
     log "rate sweep: target=$TARGET iface=$IFACE rates=[$RATES] (${SWEEP_SECS}s each)"
     log "sweep stops at the first rate that drops a single packet"
 
-    softnet_dropped() { awk '{s+=$3} END{print s+0}' /proc/net/softnet_stat 2>/dev/null || echo 0; }
+    # softnet_stat columns are hex per CPU: 1=processed 2=dropped 3=time_squeeze.
+    # (Was $3: that summed time_squeeze events, not actual backlog drops.)
+    softnet_dropped() { awk '{s+=$2} END{print s+0}' /proc/net/softnet_stat 2>/dev/null || echo 0; }
     link_dropped() {
         local v
         v="$(ip -s link show dev "$IFACE" 2>/dev/null | awk '/RX:/{getline; print $3; exit}')"

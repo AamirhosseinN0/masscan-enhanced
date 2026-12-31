@@ -72,6 +72,8 @@
 # MASSCAN_AUTO_BUILD = 1 rebuilds bin/masscan via scripts/build-vps.sh
 #   first when pulled source is newer than the binary (default: warn only),
 # MASSCAN_SHARDS = shard count override (default = detected CPUs / 2).
+# MASSCAN_LOSS_AUDIT = 0 disables softnet/steal sampling, cumulative drop
+#   totals and the end-of-scan loss-audit verdict (default: on).
 set -euo pipefail
 
 BIN="${MASSCAN_BIN:-./bin/masscan}"
@@ -829,6 +831,10 @@ TX_START="$(tx_now)" || true
 NETDIAG_LOG="${PREFIX}.netstat.log"
 NETDIAG_INTERVAL="${MASSCAN_NETSTAT_INTERVAL:-5}"
 case "$NETDIAG_INTERVAL" in ''|*[!0-9]*|0) NETDIAG_INTERVAL=5 ;; esac
+# Loss audit: softnet/steal sampling + cumulative totals + end-of-scan verdict.
+# Set MASSCAN_LOSS_AUDIT=0 to disable (existing diagnostics unchanged).
+LOSS_AUDIT="${MASSCAN_LOSS_AUDIT:-1}"
+case "$LOSS_AUDIT" in 0) ;; *) LOSS_AUDIT=1 ;; esac
 NETDIAG_START_NS=""
 NETDIAG_START_BYTES=""
 
@@ -938,9 +944,55 @@ qdisc_compact() { # stdout: "dropped_sum max_backlog_bytes max_backlog_packets"
         }'
 }
 
+_is_nonneg_int() { case "${1:-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac }
+
+_counter_delta() { # $1=current $2=baseline -> cur-base, cur on counter reset, else n/a
+    if ! _is_nonneg_int "${1:-}" || ! _is_nonneg_int "${2:-}"; then
+        echo "n/a"
+    elif [ "$1" -ge "$2" ]; then
+        echo $(( $1 - $2 ))
+    else
+        echo "$1"
+    fi
+}
+
+softnet_totals() { # stdout: "processed dropped time_squeeze" (summed over CPUs)
+    # /proc/net/softnet_stat columns are HEX per CPU: 1=processed,
+    # 2=dropped (RX backlog enqueue loss), 3=time_squeeze (NAPI budget ran
+    # out with work remaining -- precursor signal, not itself a drop).
+    if [ "$LOSS_AUDIT" = "0" ]; then echo "0 0 0"; return 0; fi
+    awk '
+        function hex(x,    v, i, c, d) {
+            v = 0
+            for (i = 1; i <= length(x); i++) {
+                c = substr(x, i, 1)
+                d = index("0123456789abcdef", tolower(c))
+                if (d == 0) return 0
+                v = v * 16 + (d - 1)
+            }
+            return v
+        }
+        { p += hex($1); dr += hex($2); sq += hex($3) }
+        END { printf "%s %s %s\n", p + 0, dr + 0, sq + 0 }
+    ' /proc/net/softnet_stat 2>/dev/null || echo "0 0 0"
+}
+
+cpu_jiffies() { # stdout: "total_jiffies steal_jiffies" (aggregate /proc/stat line; steal is field 9)
+    if [ "$LOSS_AUDIT" = "0" ]; then echo "0 0"; return 0; fi
+    awk '/^cpu / { t = 0; for (i = 2; i <= NF; i++) t += $i; printf "%s %s\n", t + 0, $9 + 0; exit }' /proc/stat 2>/dev/null || echo "0 0"
+}
+
+link_pkt_totals() { # stdout: "rx_packets tx_packets"
+    ip -s link show dev "$IFACE_DET" 2>/dev/null | awk '
+        /^[[:space:]]*RX:/ { if (getline > 0) rx = $2; next }
+        /^[[:space:]]*TX:/ { if (getline > 0) tx = $2; next }
+        END { if (rx != "" && tx != "") print rx " " tx }
+    '
+}
+
 netdiag_snapshot() { # $1=label $2=elapsed seconds $3=tx Mbps $4=rx Mbps
     local _label="${1:-sample}" _elapsed="${2:-?}" _tx="${3:-}" _rx="${4:-}"
-    local _ts _kv _qdisc _eth
+    local _ts _kv _qdisc _eth _sn _snp _snd _snt _cj _cjt _cjs
     _ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date 2>/dev/null || echo '?')"
     _kv="$(link_counters_kv 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
     {
@@ -952,6 +1004,14 @@ netdiag_snapshot() { # $1=label $2=elapsed seconds $3=tx Mbps $4=rx Mbps
             printf 'link: iface=%s %s\n' "$IFACE_DET" "$_kv"
         else
             printf 'link: iface=%s counters unavailable\n' "$IFACE_DET"
+        fi
+        if [ "$LOSS_AUDIT" != "0" ]; then
+            _sn="$(softnet_totals 2>/dev/null || echo '0 0 0')"
+            read -r _snp _snd _snt <<< "$_sn"
+            printf 'softnet: processed=%s dropped=%s time_squeeze=%s\n' "${_snp:-0}" "${_snd:-0}" "${_snt:-0}"
+            _cj="$(cpu_jiffies 2>/dev/null || echo '0 0')"
+            read -r _cjt _cjs <<< "$_cj"
+            printf 'cpu: total_jiffies=%s steal_jiffies=%s\n' "${_cjt:-0}" "${_cjs:-0}"
         fi
         if command -v tc >/dev/null 2>&1; then
             _qdisc="$(qdisc_summary 2>/dev/null || true)"
@@ -995,6 +1055,90 @@ netdiag_final_snapshot() { # $1=label
     netdiag_snapshot "$_label" "$_elapsed" "$_tx" "$_rx"
 }
 
+loss_audit_summary() { # $1=label (final|interrupted): end-of-scan drop verdict from guest counters
+    [ "$LOSS_AUDIT" != "0" ] || return 0
+    local _label="${1:-final}"
+    local _cur_link _cur_q _cur_sn _cur_cpu _cur_pkt
+    local _l_rxdrop _l_txdrop _l_miss _q_drop _sn_drop _sn_sqz _cpu_tot _cpu_steal _pkt_tx
+    local _b_rxdrop _b_txdrop _b_miss _b_qdrop _b_sndrop _b_sn_sqz _b_cpu_tot _b_cpu_steal _b_txpkt
+    local _d_rxdrop _d_txdrop _d_miss _d_qdrop _d_sndrop _d_sn_sqz _d_txpkt _d_steal _d_tot _steal_pct
+    local _notes="" _verdict _blk
+
+    _cur_link="$(link_live_counters 2>/dev/null || true)"
+    _cur_q="$(qdisc_compact 2>/dev/null || true)"
+    _cur_sn="$(softnet_totals 2>/dev/null || echo '0 0 0')"
+    _cur_cpu="$(cpu_jiffies 2>/dev/null || echo '0 0')"
+    _cur_pkt="$(link_pkt_totals 2>/dev/null || true)"
+    set -- $_cur_link; _l_rxdrop="${3:-}"; _l_miss="${4:-}"; _l_txdrop="${5:-}"
+    set -- $_cur_q; _q_drop="${1:-}"
+    set -- $_cur_sn; _sn_drop="${2:-}"; _sn_sqz="${3:-}"
+    set -- $_cur_cpu; _cpu_tot="${1:-}"; _cpu_steal="${2:-}"
+    set -- $_cur_pkt; _pkt_tx="${2:-}"
+    set -- ${LOSS_BASE_LINK:-}; _b_rxdrop="${3:-}"; _b_miss="${4:-}"; _b_txdrop="${5:-}"
+    _b_qdrop="${LOSS_BASE_QDROP:-}"
+    set -- ${LOSS_BASE_SOFTNET:-}; _b_sndrop="${2:-}"; _b_sn_sqz="${3:-}"
+    set -- ${LOSS_BASE_CPU:-}; _b_cpu_tot="${1:-}"; _b_cpu_steal="${2:-}"
+    set -- ${LOSS_BASE_TXPKT:-}; _b_txpkt="${2:-}"
+
+    _d_rxdrop="$(_counter_delta "$_l_rxdrop" "$_b_rxdrop")"
+    _d_txdrop="$(_counter_delta "$_l_txdrop" "$_b_txdrop")"
+    _d_miss="$(_counter_delta "$_l_miss" "$_b_miss")"
+    _d_qdrop="$(_counter_delta "$_q_drop" "$_b_qdrop")"
+    _d_sndrop="$(_counter_delta "$_sn_drop" "$_b_sndrop")"
+    _d_sn_sqz="$(_counter_delta "$_sn_sqz" "$_b_sn_sqz")"
+    _d_txpkt="$(_counter_delta "$_pkt_tx" "$_b_txpkt")"
+    _d_steal="$(_counter_delta "$_cpu_steal" "$_b_cpu_steal")"
+    _d_tot="$(_counter_delta "$_cpu_tot" "$_b_cpu_tot")"
+    if _is_nonneg_int "$_d_steal" && _is_nonneg_int "$_d_tot"; then
+        _steal_pct="$(awk -v s="$_d_steal" -v t="$_d_tot" 'BEGIN { printf "%.2f", (t > 0) ? 100 * s / t : 0 }')"
+    else
+        _steal_pct="n/a"
+    fi
+
+    _verdict="CLEAN -- no drops in any guest counter during the scan window"
+    if _is_nonneg_int "$_d_qdrop" && [ "$_d_qdrop" -gt 0 ]; then
+        _notes+="  - TX qdisc drops: $_d_qdrop packets (TX queue full / virtqueue not draining)"$'\n'
+        _verdict="LOSS DETECTED -- see source(s) listed above"
+    fi
+    if _is_nonneg_int "$_d_txdrop" && [ "$_d_txdrop" -gt 0 ]; then
+        _notes+="  - TX driver drops: $_d_txdrop packets (virtio TX path saturated)"$'\n'
+        _verdict="LOSS DETECTED -- see source(s) listed above"
+    fi
+    if _is_nonneg_int "$_d_rxdrop" && [ "$_d_rxdrop" -gt 0 ]; then
+        _notes+="  - RX driver drops: $_d_rxdrop packets (alloc/refill failure in virtio RX)"$'\n'
+        _verdict="LOSS DETECTED -- see source(s) listed above"
+    fi
+    if _is_nonneg_int "$_d_miss" && [ "$_d_miss" -gt 0 ]; then
+        _notes+="  - RX missed errors: $_d_miss packets (RX ring overrun)"$'\n'
+        _verdict="LOSS DETECTED -- see source(s) listed above"
+    fi
+    if _is_nonneg_int "$_d_sndrop" && [ "$_d_sndrop" -gt 0 ]; then
+        _notes+="  - RX softnet backlog drops: $_d_sndrop packets (kernel RX backlog full)"$'\n'
+        _verdict="LOSS DETECTED -- see source(s) listed above"
+    fi
+    if _is_nonneg_int "$_d_sn_sqz" && [ "$_d_sn_sqz" -gt 0 ]; then
+        _notes+="  - softnet time_squeeze events: $_d_sn_sqz (NAPI budget exhausted with work remaining -- precursor signal, not itself a drop)"$'\n'
+    fi
+    if _is_nonneg_int "$_d_steal" && [ "${_steal_pct:-0}" != "n/a" ]; then
+        _steal_hi="$(awk -v p="$_steal_pct" 'BEGIN { print (p + 0 >= 1) ? 1 : 0 }')"
+        if [ "$_steal_hi" = "1" ]; then
+            _notes+="  - CPU steal: ${_steal_pct}% of total CPU time (host descheduling vCPUs -- explains rate/dip bursts)"$'\n'
+        fi
+    fi
+
+    _blk="$(
+        printf '=== loss audit (%s): guest-counter deltas since scan start ===\n' "$_label"
+        printf 'tx_qdisc_dropped=%s tx_driver_dropped=%s rx_driver_dropped=%s rx_missed=%s softnet_dropped=%s softnet_time_squeeze=%s steal=%s%% nic_tx_packets_delta=%s planned_wire=%s\n' \
+            "$_d_qdrop" "$_d_txdrop" "$_d_rxdrop" "$_d_miss" "$_d_sndrop" "$_d_sn_sqz" "$_steal_pct" "$_d_txpkt" "${TOTAL_WIRE:-n/a}"
+        if [ -n "$_notes" ]; then printf '%b' "$_notes"; fi
+        printf 'verdict: %s\n' "$_verdict"
+        printf 'note: guest counters cannot see provider/host-side drops after packets leave the guest; proof standard = zero deltas here + zero diff on a golden low-rate retest. Per-shard RX-ring/TX-fallback detail: see loss-audit line in %s.shards.log\n' "${PREFIX}"
+        printf '=== end loss audit (%s) ===\n' "$_label"
+    )"
+    printf '%s\n' "$_blk"
+    printf '%s\n' "$_blk" >> "$NETDIAG_LOG" 2>/dev/null || true
+}
+
 echo "[+] detected $NPROC CPU(s) -> $SHARDS shard(s)${_SHARD_OVERRIDE_NOTE}: each shard is one masscan process (TX+RX) pinned to its own CPU set"
 for (( _i=1; _i<=SHARDS; _i++ )); do
     echo "[+] shard $_i/$SHARDS: cpus=${SHARD_CPUSET[$_i]} rate=${SHARD_RATE[$_i]} src-ports=${SHARD_PORTRANGE[$_i]} -> ${PREFIX}.shard${_i}.lst"
@@ -1026,6 +1170,8 @@ rm -f "${PREFIX}".shard*.lst 2>/dev/null || true # stale shard outputs from a pr
     echo "# interval=${NETDIAG_INTERVAL}s (override with MASSCAN_NETSTAT_INTERVAL)"
     echo "# tx_mbps/rx_mbps are guest interface byte-rate deltas; RX includes packets later dropped by the per-shard BPF"
     echo "# link: interface counters before BPF/userspace; qdisc: tc backlog/queue/drop summary; ethtool: nonzero drop/miss/error/queue-drop driver counters"
+    echo "# softnet: /proc/net/softnet_stat summed over CPUs (hex cols processed/dropped/time_squeeze); cpu: /proc/stat total+steal jiffies (steal% = host descheduling)"
+    echo "# loss_cum: cumulative drop deltas since monitor start; loss audit (end): counter DELTAS since scan start naming the bottleneck source (disable: MASSCAN_LOSS_AUDIT=0)"
 } > "$NETDIAG_LOG" 2>/dev/null || true
 
 if [ ! -x "$BIN" ] && ! command -v "$BIN" >/dev/null 2>&1; then
@@ -1035,6 +1181,12 @@ if [ ! -x "$BIN" ] && ! command -v "$BIN" >/dev/null 2>&1; then
 fi
 NETDIAG_START_NS="$(date +%s%N 2>/dev/null || echo 0)"
 NETDIAG_START_BYTES="$(link_byte_totals 2>/dev/null || true)"
+# Loss-audit baselines (absolute counters at scan start; verdict = delta).
+LOSS_BASE_LINK="$(link_live_counters 2>/dev/null || true)"
+LOSS_BASE_QDROP="$(qdisc_compact 2>/dev/null | awk '{print $1 + 0}')"; LOSS_BASE_QDROP="${LOSS_BASE_QDROP:-0}"
+LOSS_BASE_SOFTNET="$(softnet_totals 2>/dev/null || echo '0 0 0')"
+LOSS_BASE_CPU="$(cpu_jiffies 2>/dev/null || echo '0 0')"
+LOSS_BASE_TXPKT="$(link_pkt_totals 2>/dev/null || true)"
 netdiag_snapshot "start" "0" || true
 shard_dead() { # bash reaps dead background jobs, so a gone /proc entry also means dead
     local st
@@ -1090,6 +1242,7 @@ handle_interrupt() { # Ctrl+C / SIGTERM: stop shards, save partials, keep state
         wait "$MONITOR_PID" 2>/dev/null
     fi
     netdiag_final_snapshot "interrupted" || true
+    loss_audit_summary "interrupted" || true
     rm -f "${PREFIX}.chunk.tmp" 2>/dev/null || true
     do_merge
     echo "[+] partial results saved: $(wc -l < "${PREFIX}.lst" 2>/dev/null || echo 0) unique results in ${PREFIX}.lst"
@@ -1160,6 +1313,16 @@ fi
         set -- $_qcompact_init
         _prev_qdrop="${1:-0}"; _live_qbackb="${2:-0}"; _live_qbackp="${3:-0}"
     fi
+    # Cumulative loss totals (sum of per-sample deltas since monitor start).
+    _cum_rxdrop=0; _cum_txdrop=0; _cum_miss=0; _cum_qdrop=0; _cum_sdrop=0; _cum_sqz=0
+    _live_sdrop_delta=0; _live_sqz_delta=0; _prev_sdrop=""; _prev_sqz=""
+    if [ "$LOSS_AUDIT" != "0" ]; then
+        _sn_init="$(softnet_totals 2>/dev/null || true)"
+        if [ -n "$_sn_init" ]; then
+            set -- $_sn_init
+            _prev_sdrop="${2:-0}"; _prev_sqz="${3:-0}"
+        fi
+    fi
     prev_dsent=0; hist=()
     off=(); dead=()
     for (( _mi=1; _mi<=SHARDS; _mi++ )); do off[$_mi]=0; dead[$_mi]=0; done
@@ -1226,6 +1389,33 @@ fi
         else
             _live_qdrop_delta="?"; _live_qbackb="?"; _live_qbackp="?"
         fi
+        # Cumulative loss totals since monitor start + softnet sample.
+        _is_nonneg_int "$_live_rxdrop_delta" && _cum_rxdrop=$(( _cum_rxdrop + _live_rxdrop_delta ))
+        _is_nonneg_int "$_live_txdrop_delta" && _cum_txdrop=$(( _cum_txdrop + _live_txdrop_delta ))
+        _is_nonneg_int "$_live_miss_delta" && _cum_miss=$(( _cum_miss + _live_miss_delta ))
+        _is_nonneg_int "$_live_qdrop_delta" && _cum_qdrop=$(( _cum_qdrop + _live_qdrop_delta ))
+        _live_sdrop_delta=0; _live_sqz_delta=0
+        if [ "$LOSS_AUDIT" != "0" ]; then
+            _sn_now="$(softnet_totals 2>/dev/null || true)"
+            if [ -n "$_sn_now" ]; then
+                set -- $_sn_now
+                _cur_sdrop="${2:-}"; _cur_sqz="${3:-}"
+                if _is_nonneg_int "$_cur_sdrop" && _is_nonneg_int "${_prev_sdrop:-}"; then
+                    if [ "$_cur_sdrop" -ge "$_prev_sdrop" ]; then _live_sdrop_delta=$(( _cur_sdrop - _prev_sdrop )); else _live_sdrop_delta="$_cur_sdrop"; fi
+                    _cum_sdrop=$(( _cum_sdrop + _live_sdrop_delta ))
+                fi
+                if _is_nonneg_int "$_cur_sqz" && _is_nonneg_int "${_prev_sqz:-}"; then
+                    if [ "$_cur_sqz" -ge "$_prev_sqz" ]; then _live_sqz_delta=$(( _cur_sqz - _prev_sqz )); else _live_sqz_delta="$_cur_sqz"; fi
+                    _cum_sqz=$(( _cum_sqz + _live_sqz_delta ))
+                fi
+                _is_nonneg_int "$_cur_sdrop" && _prev_sdrop="$_cur_sdrop"
+                _is_nonneg_int "$_cur_sqz" && _prev_sqz="$_cur_sqz"
+            fi
+        fi
+        _cum_note=""
+        if [ "$_cum_rxdrop" -gt 0 ] || [ "$_cum_txdrop" -gt 0 ] || [ "$_cum_qdrop" -gt 0 ] || [ "$_cum_sdrop" -gt 0 ] || [ "$_cum_miss" -gt 0 ]; then
+            _cum_note=" cumdrop(rx${_cum_rxdrop} tx${_cum_txdrop} miss${_cum_miss} q${_cum_qdrop} sd${_cum_sdrop})"
+        fi
         dt=$(( (ns - prevns) / 1000000000 ))
         if [ -n "${cur:-}" ] && [ -n "${prev:-}" ] && [ "$dt" -ge 1 ]; then
             inst=$(( (cur - prev) / dt ))
@@ -1279,7 +1469,7 @@ fi
                     eta="--:--:--"; waitnote=" | sending done -- waiting for late replies"
                 fi
             fi
-            echo "[run-sharded] [$bar] ${pct}% | sent $(human "$dsent")/$tot_s | $inst pps (mean $mean_rate, target $RATE) | found $seen | ETA $eta$waitnote | net tx=${_live_tx}Mbps rx=${_live_rx}Mbps drp=rx${_live_rxdrop_delta}/tx${_live_txdrop_delta} miss${_live_miss_delta} qdrop${_live_qdrop_delta} qback=${_live_qbackb}B/${_live_qbackp}p"
+            echo "[run-sharded] [$bar] ${pct}% | sent $(human "$dsent")/$tot_s | $inst pps (mean $mean_rate, target $RATE) | found $seen | ETA $eta$waitnote | net tx=${_live_tx}Mbps rx=${_live_rx}Mbps drp=rx${_live_rxdrop_delta}/tx${_live_txdrop_delta} miss${_live_miss_delta} qdrop${_live_qdrop_delta} qback=${_live_qbackb}B/${_live_qbackp}p sd=${_live_sdrop_delta} sqz=${_live_sqz_delta}${_cum_note}"
             write_state "$dsent" "$seen" || true
         fi
         diag_ns="$(date +%s%N)"
@@ -1299,6 +1489,9 @@ fi
             fi
             diag_elapsed=$(( (diag_ns - ${NETDIAG_START_NS:-$diag_ns}) / 1000000000 ))
             netdiag_snapshot "periodic" "$diag_elapsed" "$diag_tx" "$diag_rx"
+            if [ "$LOSS_AUDIT" != "0" ]; then
+                printf 'loss_cum: rx_dropped=%s tx_dropped=%s rx_missed=%s qdisc_dropped=%s softnet_dropped=%s softnet_time_squeeze=%s\n' "$_cum_rxdrop" "$_cum_txdrop" "$_cum_miss" "$_cum_qdrop" "$_cum_sdrop" "$_cum_sqz" >> "$NETDIAG_LOG" 2>/dev/null || true
+            fi
             _netdiag_prev_ns="$diag_ns"
             [ -n "$diag_cur" ] && _netdiag_prev_bytes="$diag_cur"
         fi
@@ -1319,6 +1512,7 @@ done
 kill "$MONITOR_PID" 2>/dev/null || true
 wait "$MONITOR_PID" 2>/dev/null || true
 netdiag_final_snapshot "final" || true
+loss_audit_summary "final" || true
 rm -f "${PREFIX}.chunk.tmp" 2>/dev/null || true
 
 # Print shard-log highlights (failures / ring self-heal) kept off the terminal.
