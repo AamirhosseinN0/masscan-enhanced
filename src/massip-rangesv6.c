@@ -523,6 +523,9 @@ range6list_pick(const struct Range6List *targets, uint64_t index)
         exit(1);
     }
 
+    /* Single-range fast path: picker[0]==0 in range6list_optimize, so identical to binary-search result below. */
+    if (targets->count == 1)
+        return _int128_add64(targets->list[0].begin, index - picker[0]);
 
     for (;;) {
         mid = min + (max-min)/2;

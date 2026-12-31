@@ -853,6 +853,9 @@ rangelist_pick(const struct RangeList *targets, uint64_t index)
         return rangelist_pick_linearsearch(targets, index);
     }
 
+    /* Single-range fast path: picker[0]==0, so identical to the binary-search result below. */
+    if (targets->count == 1)
+        return (unsigned)((uint64_t)targets->list[0].begin + index);
 
     for (;;) {
         mid = min + (max-min)/2;

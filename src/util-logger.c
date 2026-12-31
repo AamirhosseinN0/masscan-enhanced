@@ -19,6 +19,11 @@ void LOG_add_level(int x)
     global_debug_level += x;
 }
 
+int log_enabled(int level)
+{
+    return (level <= global_debug_level);
+}
+
 /***************************************************************************
  ***************************************************************************/
 static void

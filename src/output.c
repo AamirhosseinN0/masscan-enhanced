@@ -755,7 +755,6 @@ output_report_status(struct Output *out, time_t timestamp, int status,
 {
     FILE *fp = out->fp;
     time_t now = time(0);
-    ipaddress_formatted_t fmt = ipaddress_fmt(ip);
 
     global_now = now;
 
@@ -770,6 +769,7 @@ output_report_status(struct Output *out, time_t timestamp, int status,
      * line screen */
     if (out->is_interactive || out->format == 0 || out->format == Output_Interactive) {
         unsigned count;
+        ipaddress_formatted_t fmt = ipaddress_fmt(ip);
 
         switch (ip_proto) {
         case 0: /* ARP */

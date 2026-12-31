@@ -976,7 +976,59 @@ template_set_target_ipv4(
     struct TemplatePacket *tmpl = NULL;
     unsigned xsum2;
     uint64_t entropy = tmplset->entropy;
-    
+
+    /*
+     * R5 fast path for the default TCP template (Ethernet/IPv4/TCP,
+     * 58 bytes: Eth14+IP20+TCP24 incl. 4-byte MSS option). Taken only
+     * when the live template structurally matches those constants;
+     * anything else (VLAN, raw-IP/NULL datalink, other TCP options
+     * changing the length, non-Ethernet offsets) falls through to the
+     * generic path below, which is unchanged. Bytes and the
+     * checksum_ip/checksum_tcp partials are read live from the
+     * template (never hardcoded), so mutations such as
+     * template_set_ttl() that update the packet byte and recompute
+     * checksum_ip remain correct. Output is byte-identical to the
+     * generic TCP path for inputs satisfying the predicate.
+     */
+    if (port_them < Templ_TCP + 65536 && sizeof_px >= 58) {
+        struct TemplatePacket *tmpl_tcp = &tmplset->pkts[Proto_TCP];
+        if (tmpl_tcp->proto == Proto_TCP
+            && tmpl_tcp->ipv4.length == 58
+            && tmpl_tcp->ipv4.offset_ip == 14
+            && tmpl_tcp->ipv4.offset_tcp == 34
+            && tmpl_tcp->ipv4.offset_app == 58) {
+            unsigned old_total_length;
+            *r_length = 58;
+            memcpy(px, tmpl_tcp->ipv4.packet, 58);
+            ip_id = ip_them ^ port_them ^ seqno;
+            old_total_length = (unsigned)(px[14+2] << 8) | px[14+3];
+            store_be16(px + 14 + 2, 44);
+            store_be16(px + 14 + 4, ip_id);
+            store_be32(px + 14 + 12, ip_me);
+            store_be32(px + 14 + 16, ip_them);
+            xsum2 = ipv4_header_checksum_finish(
+                        tmpl_tcp->ipv4.checksum_ip,
+                        old_total_length, 44,
+                        ip_id, ip_me, ip_them);
+            store_be16(px + 14 + 10, xsum2);
+            store_be16(px + 34 + 0, port_me);
+            store_be16(px + 34 + 2, port_them);
+            store_be32(px + 34 + 4, seqno);
+            xsum = (uint64_t)tmpl_tcp->ipv4.checksum_tcp
+                    + (uint64_t)ip_me
+                    + (uint64_t)ip_them
+                    + (uint64_t)port_me
+                    + (uint64_t)port_them
+                    + (uint64_t)seqno;
+            xsum = (xsum >> 16) + (xsum & 0xFFFF);
+            xsum = (xsum >> 16) + (xsum & 0xFFFF);
+            xsum = (xsum >> 16) + (xsum & 0xFFFF);
+            xsum = ~xsum;
+            store_be16(px + 34 + 16, (unsigned)xsum);
+            return;
+        }
+    }
+
     *r_length = sizeof_px;
 
     /*

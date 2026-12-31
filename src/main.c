@@ -33,6 +33,7 @@
 #include "crypto-base64.h"      /* base64 encode/decode */
 #include "templ-pkt.h"          /* packet template, that we use to send */
 #include "util-logger.h"             /* adjust with -v command-line opt */
+#include "util-divmod64.h"           /* exact recip.-based div/mod */
 #include "stack-ndpv6.h"        /* IPv6 Neighbor Discovery Protocol */
 #include "stack-arpv4.h"        /* Handle ARP resolution and requests */
 #include "rawsock.h"            /* API on top of Linux, Windows, Mac OS X*/
@@ -213,10 +214,13 @@ transmit_thread(void *v) /*aka. scanning_thread() */
     uint64_t rate = (uint64_t)masscan->max_rate;
     unsigned r = (unsigned)retries + 1;
     uint64_t range;
+    uint64_t range_recip;
     uint64_t range_ipv6;
     struct BlackRock blackrock;
     uint64_t count_ipv4 = rangelist_count(&masscan->targets.ipv4);
     uint64_t count_ipv6 = range6list_count(&masscan->targets.ipv6).lo;
+    uint64_t count_ipv4_recip = divmod64_reciprocal(count_ipv4);
+    uint64_t count_ipv6_recip = divmod64_reciprocal(count_ipv6);
     struct Throttler *throttler = parms->throttler;
     struct TemplateSet pkt_template = templ_copy(parms->tmplset);
     struct Adapter *adapter = parms->adapter;
@@ -267,6 +271,7 @@ infinite:
     range = count_ipv4 * rangelist_count(&masscan->targets.ports)
             + count_ipv6 * rangelist_count(&masscan->targets.ports);
     range_ipv6 = count_ipv6 * rangelist_count(&masscan->targets.ports);
+    range_recip = divmod64_reciprocal(range);
     blackrock_init(&blackrock, range, seed, masscan->blackrock_rounds);
 
     /* Calculate the 'start' and 'end' of a scan. One reason to do this is
@@ -335,7 +340,11 @@ infinite:
              *  IP address and port that the index refers to.
              */
             xXx = (i + (r--) * rate);
-            if (rate > range)
+            if (range > 1) {
+                uint64_t rem;
+                divmod64(xXx, range, range_recip, &rem);
+                xXx = rem;
+            } else if (rate > range)
                 xXx %= range;
             else
                 while (xXx >= range)
@@ -347,9 +356,12 @@ infinite:
                 unsigned port_them;
                 ipv6address ip_me;
                 unsigned port_me;
+                uint64_t rem6;
+                uint64_t q6;
 
-                ip_them = range6list_pick(&masscan->targets.ipv6, xXx % count_ipv6);
-                port_them = rangelist_pick(&masscan->targets.ports, xXx / count_ipv6);
+                q6 = divmod64(xXx, count_ipv6, count_ipv6_recip, &rem6);
+                ip_them = range6list_pick(&masscan->targets.ipv6, rem6);
+                port_them = rangelist_pick(&masscan->targets.ports, q6);
 
                 ip_me = src.ipv6;
                 port_me = src.port;
@@ -374,11 +386,14 @@ infinite:
                 ipv4address port_them;
                 unsigned ip_me;
                 unsigned port_me;
+                uint64_t rem4;
+                uint64_t q4;
 
                 xXx -= range_ipv6;
 
-                ip_them = rangelist_pick(&masscan->targets.ipv4, xXx % count_ipv4);
-                port_them = rangelist_pick(&masscan->targets.ports, xXx / count_ipv4);
+                q4 = divmod64(xXx, count_ipv4, count_ipv4_recip, &rem4);
+                ip_them = rangelist_pick(&masscan->targets.ipv4, rem4);
+                port_them = rangelist_pick(&masscan->targets.ports, q4);
 
                 /*
                  * SYN-COOKIE LOGIC
@@ -963,7 +978,7 @@ receive_thread(void *v)
                 usecs);
         }
 
-        {
+        if (log_enabled(5)) {
             char buf[64];
             LOGip(5, ip_them, port_them, "-> TCP ackno=0x%08x flags=0x%02x(%s)\n",
                 seqno_me,

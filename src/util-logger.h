@@ -9,4 +9,8 @@ void LOGnet(unsigned port_me, ipaddress ip_them, const char *fmt, ...);
 
 void LOG_add_level(int level);
 
+/* Mirrors the gate inside vLOG/vLOGip (level <= global_debug_level) so
+ * callers can skip evaluating expensive arguments when disabled. */
+int log_enabled(int level);
+
 #endif

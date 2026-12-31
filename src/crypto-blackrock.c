@@ -253,6 +253,32 @@ READ(uint64_t r, uint64_t R, uint64_t seed)
     return R;
 }
 
+/***************************************************************************
+ * READ() with the round rotation (seed<<r)^(seed>>(64-r)) supplied
+ * precomputed as 'rot', for callers that know 'r' at compile time.
+ * The sbox mixing below is identical to READ(); 'r' is still needed
+ * for the per-byte xor in GETBYTEK, exactly as in READ().
+ ***************************************************************************/
+static inline uint64_t
+READK(uint64_t rot, uint64_t r, uint64_t R, uint64_t seed)
+{
+    uint64_t r0, r1, r2, r3;
+
+#define GETBYTEK(R,n) ((((R)>>(n*8))^seed^r)&0xFF)
+
+    R ^= rot;
+
+    r0 = sbox[GETBYTEK(R,0)]<< 0 | sbox[GETBYTEK(R,1)]<< 8;
+    r1 = (sbox[GETBYTEK(R,2)]<<16UL | sbox[GETBYTEK(R,3)]<<24UL)&0x0ffffFFFFUL;
+    r2 = sbox[GETBYTEK(R,4)]<< 0 | sbox[GETBYTEK(R,5)]<< 8;
+    r3 = (sbox[GETBYTEK(R,6)]<<16UL | sbox[GETBYTEK(R,7)]<<24UL)&0x0ffffFFFFUL;
+
+    R = r0 ^ r1 ^ r2<<23UL ^ r3<<33UL;
+
+#undef GETBYTEK
+    return R;
+}
+
 
 /***************************************************************************
  *
@@ -272,6 +298,68 @@ ENCRYPT(unsigned r, uint64_t a, uint64_t b,
     uint64_t tmp;
 
     R = blackrock_divmod(m, a, a_recip, &L);
+
+    if (r == 14) {
+        const uint64_t rot1  = (seed << 1)  ^ (seed >> (64 - 1));
+        const uint64_t rot2  = (seed << 2)  ^ (seed >> (64 - 2));
+        const uint64_t rot3  = (seed << 3)  ^ (seed >> (64 - 3));
+        const uint64_t rot4  = (seed << 4)  ^ (seed >> (64 - 4));
+        const uint64_t rot5  = (seed << 5)  ^ (seed >> (64 - 5));
+        const uint64_t rot6  = (seed << 6)  ^ (seed >> (64 - 6));
+        const uint64_t rot7  = (seed << 7)  ^ (seed >> (64 - 7));
+        const uint64_t rot8  = (seed << 8)  ^ (seed >> (64 - 8));
+        const uint64_t rot9  = (seed << 9)  ^ (seed >> (64 - 9));
+        const uint64_t rot10 = (seed << 10) ^ (seed >> (64 - 10));
+        const uint64_t rot11 = (seed << 11) ^ (seed >> (64 - 11));
+        const uint64_t rot12 = (seed << 12) ^ (seed >> (64 - 12));
+        const uint64_t rot13 = (seed << 13) ^ (seed >> (64 - 13));
+        const uint64_t rot14 = (seed << 14) ^ (seed >> (64 - 14));
+
+        tmp = L + READK(rot1, 1, R, seed);
+        tmp = blackrock_mod(tmp, a, a_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot2, 2, R, seed);
+        tmp = blackrock_mod(tmp, b, b_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot3, 3, R, seed);
+        tmp = blackrock_mod(tmp, a, a_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot4, 4, R, seed);
+        tmp = blackrock_mod(tmp, b, b_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot5, 5, R, seed);
+        tmp = blackrock_mod(tmp, a, a_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot6, 6, R, seed);
+        tmp = blackrock_mod(tmp, b, b_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot7, 7, R, seed);
+        tmp = blackrock_mod(tmp, a, a_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot8, 8, R, seed);
+        tmp = blackrock_mod(tmp, b, b_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot9, 9, R, seed);
+        tmp = blackrock_mod(tmp, a, a_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot10, 10, R, seed);
+        tmp = blackrock_mod(tmp, b, b_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot11, 11, R, seed);
+        tmp = blackrock_mod(tmp, a, a_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot12, 12, R, seed);
+        tmp = blackrock_mod(tmp, b, b_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot13, 13, R, seed);
+        tmp = blackrock_mod(tmp, a, a_recip);
+        L = R; R = tmp;
+        tmp = L + READK(rot14, 14, R, seed);
+        tmp = blackrock_mod(tmp, b, b_recip);
+        L = R; R = tmp;
+
+        return a * R + L;
+    }
 
     for (j=1; j<=r; j++) {
         tmp = L + READ(j, R, seed);
