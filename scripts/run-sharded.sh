@@ -69,6 +69,8 @@
 # Optional env: SRC1..SRCN = routed source IPs per shard (usually you
 # only have one routed IP on a VPS - leave unset and port ranges demux),
 # MASSCAN_BIN = path to binary (default ./bin/masscan),
+# MASSCAN_AUTO_BUILD = 1 rebuilds bin/masscan via scripts/build-vps.sh
+#   first when pulled source is newer than the binary (default: warn only),
 # MASSCAN_SHARDS = shard count override (default = detected CPUs / 2).
 set -euo pipefail
 
@@ -78,6 +80,34 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # Fall back to the repo-root binary when run from another folder.
 if [ -z "${MASSCAN_BIN:-}" ] && [ ! -x "$BIN" ] && [ -x "$REPO_DIR/bin/masscan" ]; then
     BIN="$REPO_DIR/bin/masscan"
+fi
+
+# --- stale-binary guard ---------------------------------------------------
+# `git pull` updates SOURCE, not the compiled binary (Linux builds use
+# -march=native, so the binary must be rebuilt on this machine anyway).
+# If any src/*.c|h or the Makefile is newer than $REPO_DIR/bin/masscan,
+# the scan would silently run the OLD binary: warn loudly. With
+# MASSCAN_AUTO_BUILD=1, rebuild first via scripts/build-vps.sh.
+if [ -e "$REPO_DIR/bin/masscan" ] && [ -d "$REPO_DIR/src" ]; then
+    _bin_abs="$(cd "$(dirname "$REPO_DIR/bin/masscan")" 2>/dev/null && pwd)/$(basename -- "$REPO_DIR/bin/masscan")"
+    case "$BIN" in
+        /*) _run_abs="$BIN" ;;
+        *)  _run_abs="$(pwd)/${BIN#./}" ;;
+    esac
+    if [ "$_run_abs" = "$_bin_abs" ]; then
+        _newer="$(find "$REPO_DIR/src" "$REPO_DIR/Makefile" -type f \( -name '*.c' -o -name '*.h' -o -name 'Makefile' \) -newer "$REPO_DIR/bin/masscan" -print -quit 2>/dev/null || true)"
+        if [ -n "$_newer" ]; then
+            echo "[!] WARNING: bin/masscan is OLDER than ${_newer#$REPO_DIR/}" >&2
+            echo "[!] You pulled new source without rebuilding - this scan would run the OLD binary." >&2
+            echo "[!] Rebuild with:  (cd \"$REPO_DIR\" && ./scripts/build-vps.sh)" >&2
+            if [ "${MASSCAN_AUTO_BUILD:-0}" = "1" ]; then
+                echo "[!] MASSCAN_AUTO_BUILD=1: rebuilding now..." >&2
+                (cd "$REPO_DIR" && ./scripts/build-vps.sh) || { echo "[!] rebuild failed; aborting" >&2; exit 1; }
+            fi
+        fi
+        unset _newer
+    fi
+    unset _bin_abs _run_abs
 fi
 
 # --- ports from file: masscan_ports_tcp_part1.txt / part2.txt -------------
